@@ -88,8 +88,9 @@ class Analysis(Struct):
 	unplaced: frozenset[Address]
 	"""Where each store the final pass can't place is."""
 	falls: Mapping[Address, Address]
-	strays: Mapping[Address, frozenset[Address]]
 	"""Where control runs past the end of a function's code, by where the function starts."""
+	strays: Mapping[Address, frozenset[Address]]
+	"""Where a function branches or calls to that no function starts at, by where it starts."""
 
 
 def analyze(
@@ -224,10 +225,9 @@ def _never_comes_back(
 ) -> bool:
 	match site.target:
 		case Known(values=values):
-			return bool(values) and all(
-				(graph := graphs.get(normalized(Address(value), machine))) is not None
-				and not graph.returns
-				for value in values
+			reached = tuple(graphs.get(normalized(Address(value), machine)) for value in values)
+			return bool(reached) and all(
+				graph is not None and not graph.returns for graph in reached
 			)
 		case Top() | Unreached() | Dead():
 			return False

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from elftools.elf.elffile import ELFFile
 
 from dynamic_call_tree_resolution.loader.functions import (
+	codeless_never_returns,
 	declarations,
 	functions_from_dwarf,
 	functions_from_symtab,
@@ -97,13 +98,12 @@ def _load(stream: BinaryIO) -> Program:
 	)
 	machine = Machine(elf.header["e_machine"])
 	markers = mapping_markers(symtab)
+	functions = merge_functions(functions_from_symtab(symtab), functions_from_dwarf(dwarf), machine)
 	return Program(
 		byte_order=byte_order,
 		pointer_size=pointer_size,
 		machine=machine,
-		functions=merge_functions(
-			functions_from_symtab(symtab), functions_from_dwarf(dwarf), machine
-		),
+		functions=functions,
 		objects=merge_objects(
 			objects_from_symtab(symtab),
 			objects_from_dwarf(dwarf, pointer_size, byte_order),
@@ -126,7 +126,21 @@ def _load(stream: BinaryIO) -> Program:
 		link_references=link_references(elf, reference_types(machine)),
 		inlined=inlined(dwarf),
 		declarations=declarations(dwarf),
-		never_returns=never_returns(dwarf, machine),
+		never_returns=never_returns(dwarf, machine)
+		| codeless_never_returns(
+			dwarf,
+			symtab,
+			functions,
+			tuple(
+				Span(
+					start=Address(section.address),
+					end=Address(section.address + len(section.data)),
+				)
+				for section in sections.values()
+				if section.flags & SHF_ALLOC
+			),
+			machine,
+		),
 		noreturn_inlines=noreturn_inlines(dwarf),
 		parameterless=parameterless(dwarf, machine),
 		symbol_addresses=symbol_addresses(symtab, machine),

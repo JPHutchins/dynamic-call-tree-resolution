@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 	from elftools.elf.sections import Symbol, SymbolTableSection
 
+	from dynamic_call_tree_resolution.span import Span
+
 
 def defined_function_names(path: Path) -> frozenset[str]:
 	with path.open("rb") as stream:
@@ -153,6 +155,41 @@ def never_returns(dwarf: DWARFInfo | None, machine: Machine) -> frozenset[Addres
 		return frozenset()
 	return frozenset(
 		_code_start(_low_pc(die), machine) for die in _subprograms_with_code(dwarf) if noreturn(die)
+	)
+
+
+def codeless_never_returns(
+	dwarf: DWARFInfo | None,
+	symtab: SymbolTableSection | None,
+	functions: Iterable[Address],
+	sections: tuple[Span, ...],
+	machine: Machine,
+) -> frozenset[Address]:
+	"""Where the symbols are that the image has no code for and every declaration says never return."""
+	if dwarf is None or symtab is None:
+		return frozenset()
+	declared = tuple(filter(_declares_external_function, every_die(dwarf)))
+	names = frozenset(map(die_name, filter(noreturn, declared))) - frozenset(
+		die_name(die) for die in declared if not noreturn(die)
+	)
+	return frozenset(
+		_code_start(Address(symbol["st_value"]), machine)
+		for symbol in symtab.iter_symbols()
+		if symbol.name in names
+		and symbol["st_info"]["bind"] != "STB_LOCAL"
+		and symbol["st_shndx"] != "SHN_UNDEF"
+		and not any(symbol["st_value"] in section for section in sections)
+	) - frozenset(_code_start(address, machine) for address in functions)
+
+
+def _declares_external_function(die: DIE) -> bool:
+	return (
+		die.tag == "DW_TAG_subprogram"
+		and {
+			"DW_AT_external",
+			"DW_AT_declaration",
+		}
+		<= die.attributes.keys()
 	)
 
 

@@ -303,7 +303,7 @@ class Program(Struct):
 	declarations: Mapping[Address, Declaration] = {}
 	"""Each function's declaration, by where its code starts; a clone has its origin's."""
 	never_returns: frozenset[Address] = frozenset()
-	"""Where the code of each function DWARF declares never returns starts."""
+	"""Where each function DWARF declares never returns starts, with or without code in the image."""
 	noreturn_inlines: tuple[tuple[Span, ...], ...] = ()
 	"""The code spans of each inlined copy of a function DWARF declares never returns."""
 	parameterless: frozenset[Address] = frozenset()

@@ -125,7 +125,16 @@ def recorded_exits(
 	framed = frozenset(frame_key(frame.function) for frame in frames)
 	return tuple(
 		flatmap(
-			partial(_exit_edges, image, resolution, _labels_called(image.program, edges)),
+			partial(
+				_exit_edges,
+				image,
+				resolution,
+				_label_names(
+					image.program,
+					frozenset(edge.callee for edge in edges),
+					framed | frozenset(map(frame_key, image.names.values())),
+				),
+			),
 			(
 				start
 				for start in sorted(resolution.falls.keys() | resolution.strays.keys())
@@ -135,45 +144,43 @@ def recorded_exits(
 	)
 
 
-class _LabelCall(Struct):
-	"""A call a ``.ci`` record names, of a symbol without a type."""
-
-	caller: str
-	callee: Address
-
-
-def _labels_called(program: Program, edges: tuple[CallEdge, ...]) -> frozenset[_LabelCall]:
-	return frozenset(
-		_LabelCall(
-			caller=frame_key(edge.caller),
-			callee=normalized(program.labels[edge.callee], program.machine),
-		)
-		for edge in edges
-		if edge.callee in program.labels
+def _label_names(
+	program: Program, called: frozenset[str], functions: frozenset[str]
+) -> dict[Address, str]:
+	"""One label for each address, one that a ``.ci`` record calls if any, and never a function's."""
+	usable = sorted(
+		(label for label in program.labels if frame_key(label) not in functions), reverse=True
 	)
+	return {
+		normalized(program.labels[label], program.machine): label
+		for label in sorted(usable, key=called.__contains__)
+	}
 
 
 def _exit_edges(
-	image: Image, resolution: ProgramResolution, recorded: frozenset[_LabelCall], start: Address
+	image: Image, resolution: ProgramResolution, labels: Mapping[Address, str], start: Address
 ) -> Iterator[CallEdge]:
 	return (
 		CallEdge(
-			caller=image.names[start], callee=_symbolized(image, address), kind=EdgeKind.BINARY
+			caller=image.names[start],
+			callee=_symbolized(image, labels, address),
+			kind=EdgeKind.BINARY,
 		)
 		for address in chain(
 			(resolution.falls[start],) if start in resolution.falls else (),
 			sorted(resolution.strays.get(start, frozenset())),
 		)
-		if _LabelCall(caller=frame_key(image.names[start]), callee=address) not in recorded
 	)
 
 
-def _symbolized(image: Image, address: Address) -> str:
+def _symbolized(image: Image, labels: Mapping[Address, str], address: Address) -> str:
 	match max((start for start in image.names if start <= address), default=None):
+		case start if start == address:
+			return image.names[address]
+		case _ if address in labels:
+			return labels[address]
 		case None:
 			return f"{address:#x}"
-		case start if start == address:
-			return image.names[start]
 		case start:
 			return f"{image.names[start]}+{address - start:#x}"
 

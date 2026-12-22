@@ -1,5 +1,9 @@
 #include "harness.h"
 
+#ifndef RESET_ATTRIBUTE
+#	define RESET_ATTRIBUTE [[noreturn]]
+#endif
+
 void rom_function(void);
 void inner(void (* callee)(void));
 void outer(void);
@@ -8,6 +12,23 @@ void cycle_second(void);
 [[gnu::noinline, gnu::used]] void calls_rom(void) {
 	rom_function();
 	observe("rom");
+}
+
+[[gnu::noinline, gnu::used]] void calls_rom_in_assembly(void) {
+	__asm__ volatile ("bl rom_function" ::: "r0", "r1", "r2", "r3", "ip", "lr", "cc", "memory");
+	observe("rom");
+}
+
+RESET_ATTRIBUTE void rom_reset(void);
+
+/* GCC ends this at its call, before two bytes of padding. */
+[[gnu::noinline, gnu::used]] void ends_in_reset(void) {
+	rom_reset();
+	__builtin_unreachable();
+}
+
+[[gnu::noinline, gnu::used]] void after_reset(void) {
+	observe("after reset");
 }
 
 [[noreturn, gnu::used]] void stops(void) {

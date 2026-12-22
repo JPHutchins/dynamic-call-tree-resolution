@@ -370,20 +370,18 @@ def test_a_recorded_functions_end_is_where_its_code_ends_whatever_its_symbol_is_
 	assert {"reset: 280 bytes", "handler: 256 bytes"} <= set(capsys.readouterr().out.splitlines())
 
 
-def _stack_of_recorded_paths(tmp_path: Path, assume_frame: tuple[str, ...] = ()) -> None:
-	stack(
-		tmp_path,
-		build_cortex_m3(
-			(FIXTURES / "recorded_paths.c",),
-			tmp_path / "image.elf",
-			"-g",
-			"-O2",
-			"-fno-toplevel-reorder",
-			"-fstack-usage",
-			"-fcallgraph-info=su,da",
-			"-Wl,--defsym=rom_function=0x30001",
-		),
-		assume_frame=assume_frame,
+def _recorded_paths(tmp_path: Path, *flags: str, reset: str = "0x30101") -> Path:
+	return build_cortex_m3(
+		(FIXTURES / "recorded_paths.c", FIXTURES / "recorded_paths_other.c"),
+		tmp_path / "image.elf",
+		"-g",
+		"-O2",
+		"-fno-toplevel-reorder",
+		"-fstack-usage",
+		"-fcallgraph-info=su,da",
+		"-Wl,--defsym=rom_function=0x30001",
+		f"-Wl,--defsym=rom_reset={reset}",
+		*flags,
 	)
 
 
@@ -391,21 +389,67 @@ def test_an_overlapping_functions_target_does_not_end_the_path_of_another(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
 	"""``outer`` and ``inner`` end in one call, which only ``outer`` makes to what never returns."""
-	_stack_of_recorded_paths(tmp_path)
+	stack(tmp_path, _recorded_paths(tmp_path))
 	assert "calls_inner: 272 bytes (measured: 1)" in capsys.readouterr().out.splitlines()
 
 
 def test_an_assumed_frame_bounds_a_recorded_call_of_code_without_a_symbol_type(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-	_stack_of_recorded_paths(tmp_path, assume_frame=("rom_function=64",))
-	assert "calls_rom: 72 bytes (assumed frame: 1)" in capsys.readouterr().out.splitlines()
+	stack(tmp_path, _recorded_paths(tmp_path), assume_frame=("rom_function=64",))
+	assert {
+		"calls_rom: 72 bytes (assumed frame: 1)",
+		"calls_rom_in_assembly: 68 bytes (assumed frame: 1)",
+	} <= set(capsys.readouterr().out.splitlines())
+
+
+def test_a_call_of_what_every_declaration_says_never_returns_ends_the_path(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	stack(tmp_path, _recorded_paths(tmp_path), assume_frame=("rom_reset=64",))
+	assert "ends_in_reset: 72 bytes (assumed frame: 1)" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize(
+	("flags", "reset", "unmeasured"),
+	[
+		pytest.param(("-DRESET_ATTRIBUTE=",), "0x30101", 2, id="a plain declaration"),
+		pytest.param(("-DPLAIN_DECLARATION",), "0x30101", 2, id="declarations that disagree"),
+		pytest.param(
+			("-DRESET_ATTRIBUTE=", "-DSTATIC_FUNCTION"),
+			"0x30101",
+			2,
+			id="another unit's static function",
+		),
+		pytest.param((), "after_reset+0", 1, id="a label at a function that returns"),
+		pytest.param((), "0x15", 2, id="a label inside a function"),
+	],
+)
+def test_a_call_that_may_come_back_keeps_the_path_after_it(
+	tmp_path: Path,
+	capsys: pytest.CaptureFixture[str],
+	flags: tuple[str, ...],
+	reset: str,
+	unmeasured: int,
+) -> None:
+	stack(tmp_path, _recorded_paths(tmp_path, *flags, reset=reset))
+	assert (
+		f"ends_in_reset: unbounded, at least 8 bytes (unmeasured: {unmeasured})"
+		in capsys.readouterr().out.splitlines()
+	)
+
+
+def test_a_local_label_is_not_what_an_external_declaration_names(tmp_path: Path) -> None:
+	assert load(_recorded_paths(tmp_path, "-DLOCAL_LABEL")).never_returns & {
+		0x30100,
+		0x30200,
+	} == {0x30100}
 
 
 def test_a_fall_that_closes_a_cycle_keeps_the_cycles_row(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-	_stack_of_recorded_paths(tmp_path)
+	stack(tmp_path, _recorded_paths(tmp_path))
 	assert (
 		"cycle_second: unbounded, at least 264 bytes (recursion: 2)"
 		in capsys.readouterr().out.splitlines()
