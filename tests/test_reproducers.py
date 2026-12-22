@@ -16,7 +16,9 @@ import pytest
 from salix import Struct, replace
 
 from dynamic_call_tree_resolution import (
+	StackEntryReport,
 	Unbounded,
+	UnboundedStack,
 	build_report,
 	extract_call_sites,
 	load,
@@ -525,6 +527,33 @@ def test_the_stack_reaches_a_target_whose_address_only_unsized_assembly_computes
 		step.function
 		for step in msgspec.json.decode(capsys.readouterr().out, type=StackPathReport).path
 	][:5] == ["reset", "main", "install", "run", "deep"]
+
+
+@pytest.mark.parametrize(
+	"image",
+	[
+		pytest.param(image, id=_image_id(image))
+		for image in ASSEMBLY_LEAVES_IMAGES
+		if image.platform is Platform.CORTEX_M3
+	],
+)
+def test_an_exact_reset_counts_the_frames_below_the_assembly_that_runs_into_another_function(
+	image: Image, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	stack(
+		tmp_path,
+		_build(
+			replace(image, flags=(*image.flags, "-fstack-usage", "-fcallgraph-info=su,da")),
+			tmp_path,
+		),
+		json=True,
+	)
+	(reset,) = (
+		row
+		for row in msgspec.json.decode(capsys.readouterr().out, type=tuple[StackEntryReport, ...])
+		if row.entry == "reset"
+	)
+	assert isinstance(reset.bound, UnboundedStack) or reset.bound.bytes >= 48
 
 
 @pytest.mark.parametrize("image", [pytest.param(image, id=_image_id(image)) for image in IMAGES])
