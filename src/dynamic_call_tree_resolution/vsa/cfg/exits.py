@@ -5,14 +5,25 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from functools import partial
 from typing import TYPE_CHECKING, assert_never
 
+from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.model import Address, InstructionFamily, Machine
 from dynamic_call_tree_resolution.vsa.abi import normalized
 from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	FunctionGraph,
+	blocks_from,
+	every_instruction,
 	reachable_blocks,
 	returning_blocks,
+	stopping_blocks,
+)
+from dynamic_call_tree_resolution.vsa.cfg.operands import (
+	is_no_op,
+	loaded_literal,
+	named_address,
 )
 from dynamic_call_tree_resolution.vsa.cfg.transfers import branch_target, call_target
 
@@ -21,6 +32,9 @@ if TYPE_CHECKING:
 	from collections.abc import Set as AbstractSet
 
 	from capstone import CsInsn
+
+	from dynamic_call_tree_resolution.model import Program
+	from dynamic_call_tree_resolution.vsa.cfg.blocks import Block
 
 
 def function_falls(graphs: Mapping[Address, FunctionGraph]) -> dict[Address, Address]:
@@ -57,17 +71,65 @@ def _strays(
 		if target is not None and target not in starts
 	}
 	return (
-		frozenset(outside[start] for start in outside.keys() - _dead(machine, graph))
+		frozenset(outside[start] for start in outside.keys() & live_blocks(graph))
 		if outside
 		else frozenset()
 	)
 
 
-def _dead(machine: Machine, graph: FunctionGraph) -> frozenset[Address]:
-	"""The blocks only a call that never returns would go on to."""
-	return reachable_blocks(
-		graph.blocks, entries=(*graph.entries, *_called_blocks(machine, graph))
-	) - reachable_from_outside(machine, graph)
+def live_blocks(graph: FunctionGraph) -> frozenset[Address]:
+	"""The blocks control may reach, all but dead ones and padding."""
+	return returning_blocks(graph.blocks, graph.entries) | graph.unaccounted
+
+
+def unaccounted_blocks(program: Program, graph: FunctionGraph) -> frozenset[Address]:
+	entered = frozenset((graph.blocks[0].start, *graph.entries))
+	called = frozenset(_called_blocks(program.machine, graph)) - entered
+	accounted = reachable_blocks(graph.blocks, entries=(*graph.entries, *called))
+	last = graph.blocks[-1]
+	padding = frozenset((last.start,) if all(map(is_no_op, last.instructions)) else ())
+	return blocks_from(
+		(
+			*called,
+			*(frozenset(block.start for block in graph.blocks) - accounted - padding),
+			*(_named_blocks(program, graph) - entered),
+		),
+		graph.blocks,
+		stopping_blocks(graph.blocks),
+	)
+
+
+def _named_blocks(program: Program, graph: FunctionGraph) -> frozenset[Address]:
+	"""The blocks some instruction of the function names an address in, so a return may reach them."""
+	named = frozenset(
+		address
+		for address in flatmap(partial(_named, program), every_instruction(graph.blocks))
+		if address is not None
+	)
+	starts = tuple(block.start for block in graph.blocks)
+	return frozenset(
+		start
+		for start in map(partial(_block_holding, graph.blocks, starts), named)
+		if start is not None
+	)
+
+
+def _block_holding(
+	blocks: tuple[Block, ...], starts: tuple[Address, ...], address: int
+) -> Address | None:
+	block = blocks[max(bisect_right(starts, address) - 1, 0)]
+	return (
+		block.start
+		if any(
+			instruction.address <= address < instruction.address + instruction.size
+			for instruction in block.instructions
+		)
+		else None
+	)
+
+
+def _named(program: Program, instruction: CsInsn) -> tuple[int | None, int | None]:
+	return named_address(program, instruction), loaded_literal(program, instruction)
 
 
 def outside_target(
@@ -91,10 +153,6 @@ def _transfer_target(instruction: CsInsn, machine: Machine) -> Address | None:
 
 def _holds_code_at(graph: FunctionGraph, address: Address) -> bool:
 	return any(block.start <= address <= block.instructions[-1].address for block in graph.blocks)
-
-
-def reachable_from_outside(machine: Machine, graph: FunctionGraph) -> frozenset[Address]:
-	return returning_blocks(graph.blocks, (*graph.entries, *_called_blocks(machine, graph)))
 
 
 def _called_blocks(machine: Machine, graph: FunctionGraph) -> Iterator[Address]:

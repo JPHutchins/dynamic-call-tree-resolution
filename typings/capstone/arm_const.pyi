@@ -16,6 +16,7 @@ ARM_CC_VS: int
 ARM_INS_ADD: int
 ARM_INS_ADDW: int
 ARM_INS_ADR: int
+ARM_INS_AND: int
 ARM_INS_B: int
 ARM_INS_BKPT: int
 ARM_INS_BL: int

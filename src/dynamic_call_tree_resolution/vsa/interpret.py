@@ -305,18 +305,17 @@ def _joined_sites(site: CallSite, other: CallSite) -> CallSite:
 def _analyzed_from(
 	context: Context, graph: FunctionGraph, found: BlockStates, entered: tuple[Address, ...]
 ) -> FunctionResult:
-	function, blocks = graph.function, graph.blocks
-	reachable = (
-		reachable_blocks(blocks, entries=entered)
-		if len(found.in_states) < len(blocks)
+	dead = (
+		reachable_blocks(graph.blocks, entries=entered) - graph.unaccounted
+		if len(found.in_states) < len(graph.blocks)
 		else frozenset[Address]()
 	)
 	sites = tuple(
 		_BlockSite(block, site)
-		for block in blocks
+		for block in graph.blocks
 		if (
 			site := _site_resolution(
-				context, block, function.address, found.in_states.get(block.start), reachable
+				context, block, graph.function.address, found.in_states.get(block.start), dead
 			)
 		)
 		is not None
@@ -329,10 +328,10 @@ def _analyzed_from(
 				partial(
 					_block_observations,
 					context,
-					normalized(function.address, context.program.machine),
+					normalized(graph.function.address, context.program.machine),
 					found.in_states,
 				),
-				blocks,
+				graph.blocks,
 			)
 		),
 		indirect_observations=tuple(
@@ -551,7 +550,7 @@ def _site_resolution(
 	block: Block,
 	caller_address: Address,
 	state: State | None,
-	reachable: frozenset[Address],
+	dead: frozenset[Address],
 ) -> CallSite | None:
 	instruction = block.instructions[-1]
 	site_operand = indirect_operand(instruction, context.program.machine)
@@ -562,7 +561,7 @@ def _site_resolution(
 			caller_address=caller_address,
 			site_address=Address(instruction.address),
 			slot=None,
-			target=Dead() if block.start in reachable else Unreached(),
+			target=Dead() if block.start in dead else Unreached(),
 		)
 	match site_operand:
 		case RegisterSite(operand=operand):

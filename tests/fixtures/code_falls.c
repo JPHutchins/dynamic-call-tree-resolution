@@ -11,6 +11,7 @@ void ends_in_a_call_that_traps(void);
 void branches_into_middle(void);
 void falls_only_from_its_middle(void);
 void ends_at_its_literal(void);
+void returns_ahead_of_its_literal(void);
 void ends_at_an_unloaded_word(void);
 void ends_hand_encoded(void);
 
@@ -83,6 +84,16 @@ __asm__(
 	".size ends_at_its_literal, .-ends_at_its_literal\n"
 	PUSHES("pushes_i")
 	".balign 4\n"
+	FUNCTION("returns_ahead_of_its_literal")
+	"	push {r3, lr}\n"
+	"	ldr r0, 1f\n"
+	"	bl pushes_a\n"
+	"	pop {r3, pc}\n"
+	".balign 4\n"
+	"1:	.word 0x12345678\n"
+	".size returns_ahead_of_its_literal, .-returns_ahead_of_its_literal\n"
+	PUSHES("pushes_after_a_literal")
+	".balign 4\n"
 	FUNCTION("ends_at_an_unloaded_word")
 	"	push {r3, lr}\n"
 	"	ldr r0, 1f\n"
@@ -110,6 +121,7 @@ int main(int argc, [[maybe_unused]] char * argv[argc + 1]) {
 	branches_into_middle();
 	falls_only_from_its_middle();
 	ends_at_its_literal();
+	returns_ahead_of_its_literal();
 	ends_at_an_unloaded_word();
 	ends_hand_encoded();
 	return 0;

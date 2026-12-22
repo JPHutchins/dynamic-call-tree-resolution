@@ -31,15 +31,29 @@ if TYPE_CHECKING:
 
 
 WORD_MASK: Final = 0xFFFF_FFFF
+_NO_OPS_ON_ONE_REGISTER: Final = frozenset(
+	{arm_const.ARM_INS_MOV, arm_const.ARM_INS_MOVS, arm_const.ARM_INS_AND}
+)
+_NAMING: Final = ARM_LITERAL_LOADS | ARM_ADDITION_SIGNS.keys() | {arm_const.ARM_INS_ADR}
 
 
 def pc_relative(program: Program, instruction: CsInsn) -> int:
 	return program_counter(instruction, instruction_set_at(program, Address(instruction.address)))
 
 
+def is_no_op(instruction: CsInsn) -> bool:
+	"""Whether an Arm instruction is one that assemblers pad code with."""
+	return instruction.mnemonic in ("nop", "nop.w") or (
+		instruction.id in _NO_OPS_ON_ONE_REGISTER
+		and all(operand.type == arm_const.ARM_OP_REG for operand in instruction.operands)
+		and len(frozenset(operand.reg for operand in instruction.operands)) == 1
+		and arm_const.ARM_REG_PC not in instruction.regs_access()[1]
+	)
+
+
 def named_address(program: Program, instruction: CsInsn) -> Address | None:
 	"""The address a PC-relative Arm instruction loads from, or computes."""
-	if is_data(instruction):
+	if is_data(instruction) or instruction.id not in _NAMING:
 		return None
 	match instruction.id, arm_operands(instruction):
 		case load, [*_, source] if (
@@ -60,6 +74,15 @@ def named_address(program: Program, instruction: CsInsn) -> Address | None:
 			return _past_pc(program, instruction, ARM_ADDITION_SIGNS[addition] * offset.imm)
 		case _:
 			return None
+
+
+def loaded_literal(program: Program, instruction: CsInsn) -> int | None:
+	address = named_address(program, instruction)
+	return (
+		read_memory(program, address, program.pointer_size)
+		if instruction.id == arm_const.ARM_INS_LDR and address is not None
+		else None
+	)
 
 
 def _past_pc(program: Program, instruction: CsInsn, offset: int) -> Address:

@@ -18,9 +18,20 @@ static uintptr_t volatile entered_at;
 void second(void);
 
 /* GCC records 0 bytes for `first`, whose code runs on into `second`. */
+#ifdef INLINED
+[[noreturn, gnu::always_inline]] static inline void never_comes_back(void) {
+	__asm__ volatile (INLINED);
+	__builtin_unreachable();
+}
+
+[[gnu::noipa]] void first(void) {
+	never_comes_back();
+}
+#else
 [[gnu::naked, gnu::noinline]] void first(void) {
 	__asm__(FIRST);
 }
+#endif
 
 [[gnu::noinline]] void second(void) {
 	char volatile space[256];

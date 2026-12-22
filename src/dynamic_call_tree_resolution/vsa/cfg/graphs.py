@@ -28,19 +28,25 @@ from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	CallsNoReturn,
 	FunctionGraph,
 	LeavesNoReturnInline,
+	blocks_from,
 	conditional_exit,
 	every_instruction,
 	function_graph,
 	predecessors,
 	reachable_blocks,
+	returning_blocks,
 )
-from dynamic_call_tree_resolution.vsa.cfg.exits import outside_target, reachable_from_outside
+from dynamic_call_tree_resolution.vsa.cfg.exits import (
+	live_blocks,
+	outside_target,
+	unaccounted_blocks,
+)
 from dynamic_call_tree_resolution.vsa.cfg.jump_tables import (
 	dispatches_indirectly,
 )
 from dynamic_call_tree_resolution.vsa.cfg.operands import (
+	loaded_literal,
 	named_address,
-	read_memory,
 )
 from dynamic_call_tree_resolution.vsa.cfg.transfers import (
 	MemorySite,
@@ -49,6 +55,7 @@ from dynamic_call_tree_resolution.vsa.cfg.transfers import (
 	branch_target,
 	call_target,
 	indirect_operand,
+	is_returning_trap,
 	runs_on,
 )
 from dynamic_call_tree_resolution.vsa.links import function_extent, functions_by_start
@@ -81,14 +88,21 @@ def control_flow_graphs(program: Program) -> dict[Address, FunctionGraph]:
 	}
 	return _keep_reached_falls(
 		program,
-		_cut_noreturn_inline_exits(
+		_with_unaccounted(
 			program,
-			_cut_calls_that_never_return(
+			_cut_noreturn_inline_exits(
 				program,
-				_with_entries(
+				_cut_calls_that_never_return(
 					program,
-					decoders,
-					{start: graph for start, graph in first_graphs.items() if graph is not None},
+					_with_entries(
+						program,
+						decoders,
+						{
+							start: graph
+							for start, graph in first_graphs.items()
+							if graph is not None
+						},
+					),
 				),
 			),
 		),
@@ -272,21 +286,64 @@ def _with_last(graph: FunctionGraph, last: Block) -> FunctionGraph:
 
 
 def _runs_past_its_end(program: Program, graph: FunctionGraph, falls: Address) -> bool:
-	reachable = reachable_from_outside(program.machine, graph)
-	return graph.blocks[-1].start in reachable and not (
+	last = graph.blocks[-1]
+	return last.start in live_blocks(graph) and not (
+		normalized(graph.function.address, program.machine) in program.never_returns
+		and _stops_at_its_pool(program, graph, last, falls)
+	)
+
+
+def _stops_at_its_pool(program: Program, graph: FunctionGraph, last: Block, falls: Address) -> bool:
+	reached = returning_blocks(graph.blocks, graph.entries)
+	return (
 		_covers(program.data_in_code, falls)
 		and any(
 			named_address(program, instruction) == falls
 			for instruction in every_instruction(
-				block for block in graph.blocks if block.start in reachable
+				block for block in graph.blocks if block.start in reached
 			)
 		)
+		and not _comes_back_from_a_trap(program.machine, graph, last)
 	)
 
 
+def _comes_back_from_a_trap(machine: Machine, graph: FunctionGraph, last: Block) -> bool:
+	"""Whether some path from a trap that can return to the block's end makes no call."""
+	inbound = predecessors({block.start: block for block in graph.blocks})
+	leading = blocks_from(
+		(last.start,),
+		tuple(replace(block, successors=inbound.get(block.start, ())) for block in graph.blocks),
+		frozenset(
+			block.start
+			for block in graph.blocks
+			if block.instructions[-1].id in ARM_CALLS and not arm_predicated(block.instructions[-1])
+		),
+	)
+	return any(
+		is_returning_trap(block.instructions[-1], machine)
+		for block in graph.blocks
+		if block.start in leading
+	)
+
+
+def _with_unaccounted(
+	program: Program, graphs: Mapping[Address, FunctionGraph]
+) -> Mapping[Address, FunctionGraph]:
+	match program.machine.family:
+		case InstructionFamily.X86:
+			return graphs
+		case InstructionFamily.ARM:
+			return {
+				start: replace(graph, unaccounted=unaccounted_blocks(program, graph))
+				for start, graph in graphs.items()
+			}
+		case _ as unreachable:
+			assert_never(unreachable)
+
+
 def _cut_noreturn_inline_exits(
-	program: Program, graphs: dict[Address, FunctionGraph]
-) -> dict[Address, FunctionGraph]:
+	program: Program, graphs: Mapping[Address, FunctionGraph]
+) -> Mapping[Address, FunctionGraph]:
 	if not program.noreturn_inlines:
 		return graphs
 	return {
@@ -295,12 +352,27 @@ def _cut_noreturn_inline_exits(
 			blocks=tuple(
 				replace(block, condition=LeavesNoReturnInline(), falls=None)
 				if _leaves_noreturn_inline(program.noreturn_inlines, block)
+				and _ends_with_its_inline(program, graph, block)
 				else block
 				for block in graph.blocks
 			),
 		)
 		for start, graph in graphs.items()
 	}
+
+
+def _ends_with_its_inline(program: Program, graph: FunctionGraph, block: Block) -> bool:
+	match program.machine.family:
+		case InstructionFamily.X86:
+			return True
+		case InstructionFamily.ARM:
+			return (
+				not _comes_back_from_a_trap(program.machine, graph, block)
+				if block.falls is None
+				else _stops_at_its_pool(program, graph, block, block.falls)
+			)
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
 def _leaves_noreturn_inline(inlines: tuple[tuple[Span, ...], ...], block: Block) -> bool:
@@ -510,14 +582,14 @@ def _left_into(program: Program, instructions: tuple[CsInsn, ...]) -> Address | 
 def _literal_jump(program: Program, instructions: tuple[CsInsn, ...]) -> Address | None:
 	match program.machine.family, indirect_operand(instructions[-1], program.machine):
 		case InstructionFamily.ARM, MemorySite():
-			target = _literal(program, instructions[-1])
+			target = loaded_literal(program, instructions[-1])
 			return None if target is None else normalized(Address(target), program.machine)
 		case InstructionFamily.ARM, RegisterSite(operand=operand) if (
 			instructions[-1].id not in ARM_CALLS
 		):
 			target = next(
 				(
-					_literal(program, instruction)
+					loaded_literal(program, instruction)
 					for instruction in reversed(instructions[:-1])
 					if operand.reg in instruction.regs_access()[1]
 				),
@@ -526,12 +598,3 @@ def _literal_jump(program: Program, instructions: tuple[CsInsn, ...]) -> Address
 			return None if target is None else normalized(Address(target), program.machine)
 		case _:
 			return None
-
-
-def _literal(program: Program, instruction: CsInsn) -> int | None:
-	address = named_address(program, instruction)
-	return (
-		read_memory(program, address, program.pointer_size)
-		if instruction.id == arm_const.ARM_INS_LDR and address is not None
-		else None
-	)

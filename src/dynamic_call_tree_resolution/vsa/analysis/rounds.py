@@ -261,8 +261,9 @@ def analysis_roots(
 			_callees(
 				(
 					block
-					for block in graph.blocks
+					for block in _gap_blocks(graph)
 					if block.start not in reachable[normalized(graph.function.address, machine)]
+					or block.start in graph.unaccounted
 				),
 				machine,
 				normalized(graph.function.address, machine),

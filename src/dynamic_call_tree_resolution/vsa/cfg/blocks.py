@@ -86,6 +86,8 @@ class FunctionGraph(Struct):
 	"""Whether control can run into the start from the code before it, whose frame it then shares."""
 	returns: bool = True
 	"""Whether control may come back from a call of it."""
+	unaccounted: frozenset[Address] = frozenset()
+	"""The blocks control may also reach by a return, a register jump or a call from the function."""
 
 
 def every_instruction(blocks: Iterable[Block]) -> Iterator[CsInsn]:
@@ -123,9 +125,15 @@ def reachable_blocks(
 	cut: frozenset[Address] = frozenset(),
 	entries: tuple[Address, ...] = (),
 ) -> frozenset[Address]:
+	return blocks_from((blocks[0].start, *entries), blocks, cut)
+
+
+def blocks_from(
+	roots: tuple[Address, ...], blocks: tuple[Block, ...], cut: frozenset[Address] = frozenset()
+) -> frozenset[Address]:
 	by_start = {block.start: block for block in blocks}
-	seen = {blocks[0].start, *entries}
-	stack = [blocks[0].start, *entries]
+	seen = {*roots}
+	stack = [*roots]
 	while stack:
 		start = stack.pop()
 		for successor in () if start in cut else by_start[start].successors:
@@ -139,14 +147,15 @@ def returning_blocks(
 	blocks: tuple[Block, ...], entries: tuple[Address, ...] = ()
 ) -> frozenset[Address]:
 	"""The blocks control reaches when no call that never returns goes on."""
-	return reachable_blocks(
-		blocks,
-		frozenset(
-			block.start
-			for block in blocks
-			if isinstance(block.condition, CallsNoReturn | LeavesNoReturnInline)
-		),
-		entries,
+	return reachable_blocks(blocks, stopping_blocks(blocks), entries)
+
+
+def stopping_blocks(blocks: tuple[Block, ...]) -> frozenset[Address]:
+	"""The blocks whose end control never gets past."""
+	return frozenset(
+		block.start
+		for block in blocks
+		if isinstance(block.condition, CallsNoReturn | LeavesNoReturnInline)
 	)
 
 

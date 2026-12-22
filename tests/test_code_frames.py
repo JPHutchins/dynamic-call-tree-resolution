@@ -14,7 +14,7 @@ from dynamic_call_tree_resolution import Address, Machine, StackEntryReport, Unb
 from dynamic_call_tree_resolution.cli import stack
 from dynamic_call_tree_resolution.vsa.cfg import control_flow_graphs, function_falls
 from dynamic_call_tree_resolution.vsa.frames import code_depths, code_measure
-from tests.programs import build_program
+from tests.programs import a32, build_program
 from tests.toolchains import FIXTURES, build_cortex_m3, run_cortex_m3
 
 if TYPE_CHECKING:
@@ -72,6 +72,7 @@ def test_control_that_runs_past_a_functions_end_adds_the_function_it_runs_into(
 			"branches_into_middle",
 			"falls_only_from_its_middle",
 			"ends_at_its_literal",
+			"returns_ahead_of_its_literal",
 			"ends_at_an_unloaded_word",
 			"ends_hand_encoded",
 		),
@@ -85,8 +86,9 @@ def test_control_that_runs_past_a_functions_end_adds_the_function_it_runs_into(
 		"ends_in_trap": 0,
 		"ends_in_a_call_that_traps": 8,
 		"branches_into_middle": None,
-		"falls_only_from_its_middle": 0,
-		"ends_at_its_literal": 8 + 20,
+		"falls_only_from_its_middle": None,
+		"ends_at_its_literal": None,
+		"returns_ahead_of_its_literal": 8 + 20,
 		"ends_at_an_unloaded_word": None,
 		"ends_hand_encoded": None,
 	}
@@ -112,13 +114,150 @@ def test_control_that_runs_past_a_functions_end_adds_the_function_it_runs_into(
 def test_only_an_address_the_function_names_ends_the_path_that_runs_into_it(
 	names: str, depth: int | None
 ) -> None:
-	"""``f: names 1f; bl returns; 1: .word 0, 0; returns: bx lr``."""
+	"""``f: names 1f; bl returns; 1: .word 0, 0; returns: bx lr``, with ``f`` declared noreturn."""
 	program = build_program(
 		Machine.EM_ARM,
 		(("f", 0x1000, 0x10), ("returns", 0x1010, 2)),
 		sections={0x1000: bytes.fromhex(f"{names} 00f004f8 0000000000000000 7047")},
 		pointer_size=4,
 		data_in_code=((0x1008, 0x1010),),
+		never_returns=frozenset({0x1000}),
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
+@pytest.mark.parametrize(
+	("body", "noreturn", "depth"),
+	[
+		pytest.param("00bf00bf00bf00bf 00f004f8", False, None, id="a call that returns"),
+		pytest.param(
+			"00bf00bf00bf00bf 00f004f8", True, 0, id="a call in a function that never returns"
+		),
+		pytest.param("7047 00bf00bf00bf00bf00bf", False, 0, id="padding nothing reaches"),
+		pytest.param(
+			"7047 08b1 00bf00bf 00bf00bf",
+			False,
+			None,
+			id="padding a branch nothing reaches goes to",
+		),
+		pytest.param("7047 00bf00bf00bf00bf 00df", False, None, id="svc that nothing reaches"),
+		pytest.param("00bf00bf00bf00bf 00df 00bf", True, None, id="svc, then padding"),
+		pytest.param("00bf00bf00bf00bf 00be 00bf", True, None, id="bkpt, then padding"),
+		pytest.param("08b1 00df 01e0 00f005f8 00bf", True, None, id="svc on one of two paths"),
+		pytest.param("00df 00bf00bf00bf 00f004f8", True, 0, id="svc, then a call"),
+	],
+)
+def test_the_pool_a_function_loads_from_ends_its_path_only_if_nothing_comes_back_there(
+	body: str, noreturn: bool, depth: int | None
+) -> None:
+	"""``f: ldr.w r9, 1f; body; 1: .word 0, 0; returns: bx lr``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x18), ("returns", 0x1018, 2)),
+		sections={0x1000: bytes.fromhex(f"dff80c90 {body} 0000000000000000 7047")},
+		pointer_size=4,
+		data_in_code=((0x1010, 0x1018),),
+		never_returns=frozenset({0x1000}) if noreturn else frozenset(),
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
+@pytest.mark.parametrize(
+	("code", "depth"),
+	[
+		pytest.param("7047 00bf00bf00bf00bf00bf00bf00bf", 0, id="nop"),
+		pytest.param("7047 c046 0000 00bf aff30080 00bf00bf", 0, id="every no-op"),
+		pytest.param("7047 0120 00bf00bf00bf00bf00bf00bf", None, id="movs r0, #1"),
+		pytest.param("7047 4046 00bf00bf00bf00bf00bf00bf", None, id="mov r0, r8"),
+		pytest.param("7047 30bf 00bf00bf00bf00bf00bf00bf", None, id="wfi"),
+		pytest.param("01a2 7047 00bf00bf00bf00bf00bf00bf", None, id="adr names a no-op"),
+		pytest.param("014a 7047 00bf00bf 05100000 00000000", None, id="ldr loads its address"),
+		pytest.param("014a 7047 00bf00bf 09100000 00000000", 0, id="ldr loads the address after"),
+		pytest.param("0148 7047 00bf00bf 00000000 00bf00bf", 0, id="nop on both sides of a pool"),
+	],
+)
+def test_a_tail_of_no_ops_that_nothing_reaches_or_names_is_not_run_into(
+	code: str, depth: int | None
+) -> None:
+	"""``f: code; next: push {r4, lr}; pop {r4, pc}``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x10), ("next", 0x1010, 4)),
+		sections={0x1000: bytes.fromhex(f"{code} 10b5 10bd")},
+		pointer_size=4,
+		data_in_code=((0x1008, 0x1010 if code.endswith("00000000") else 0x100C),)
+		if code.startswith(("0148", "014a"))
+		else (),
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
+@pytest.mark.parametrize(
+	("tail", "depth"),
+	[
+		pytest.param("e320f000 e320f000", 0, id="nop"),
+		pytest.param("00000000 00000000", 0, id="zeros"),
+		pytest.param("e1a00000 e1a08008", 0, id="mov onto itself"),
+		pytest.param("e0000001 e320f000", None, id="and r0, r0, r1"),
+		pytest.param("e1a0f00f e320f000", None, id="mov pc, pc"),
+	],
+)
+def test_a_tail_of_arm_no_ops_that_nothing_reaches_is_not_run_into(
+	tail: str, depth: int | None
+) -> None:
+	"""``f: bx lr; tail; next: bx lr``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0xC), ("next", 0x100C, 4)),
+		sections={0x1000: a32(f"e12fff1e {tail} e12fff1e")},
+		pointer_size=4,
+		arm_code=((0x1000, 0x1010),),
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
+@pytest.mark.parametrize(
+	("before", "depth"),
+	[
+		pytest.param("0ff2090e", 8, id="that the function names"),
+		pytest.param("00bf00bf", 0, id="that nothing names"),
+	],
+)
+def test_the_block_after_a_call_that_never_returns_is_dead_unless_it_is_named(
+	before: str, depth: int | None
+) -> None:
+	"""``f: before; cbz r0, 1f; b returns; 1: bl stops; nop; nop; next: push {r4, lr}; ...``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x10), ("next", 0x1010, 4), ("returns", 0x1014, 2), ("stops", 0x1016, 2)),
+		sections={
+			0x1000: bytes.fromhex(f"{before} 00b1 05e0 00f005f8 00bf00bf 10b5 10bd 7047 fee7")
+		},
+		pointer_size=4,
 	)
 	assert (
 		code_depths(
@@ -237,6 +376,91 @@ def test_a_function_that_calls_through_a_register_counts_its_own_frame_and_its_s
 	]
 
 
+@pytest.mark.parametrize(
+	("nothing_reaches", "depth"),
+	[
+		pytest.param("01e0", 8, id="b 1f"),
+		pytest.param("0120", 0, id="movs r0, #1, then the call"),
+		pytest.param("00bf", 0, id="nop, then the call"),
+	],
+)
+def test_the_block_after_a_call_that_never_returns_is_alive_if_code_nothing_reaches_goes_there(
+	nothing_reaches: str, depth: int
+) -> None:
+	"""``f: cbz r0, 2f; b returns; nothing_reaches; 2: bl stops; 1: nop; nop; nop; next: ...``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x10), ("next", 0x1010, 4), ("returns", 0x1014, 2), ("stops", 0x1016, 2)),
+		sections={
+			0x1000: bytes.fromhex(
+				f"08b1 07e0 {nothing_reaches} 00f006f8 00bf00bf00bf 10b5 10bd 7047 fee7"
+			)
+		},
+		pointer_size=4,
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
+@pytest.mark.parametrize(
+	("code", "depth"),
+	[
+		pytest.param("dff80c90 00bf00bf00bf00bf00bf00bf", 0, id="behind its literal pool's load"),
+		pytest.param("dff80c90 00df 00bf00bf00bf00bf00bf", None, id="svc"),
+		pytest.param("dff80c90 00df 00bf00bf00bf 00f004f8", 0, id="svc, then a call"),
+		pytest.param("00bf00bf 00bf00bf00bf00bf00bf00bf", None, id="a pool nothing loads"),
+	],
+)
+def test_an_inlined_noreturn_copy_ends_its_functions_path_only_at_the_functions_pool(
+	code: str, depth: int | None
+) -> None:
+	"""``f: code; 1: .word 0, 0; returns: bx lr``, with the copy up to the pool."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x18), ("returns", 0x1018, 2)),
+		sections={0x1000: bytes.fromhex(f"{code} 0000000000000000 7047")},
+		pointer_size=4,
+		data_in_code=((0x1010, 0x1018),),
+		noreturn_inlines=(((0x1004, 0x1010),),),
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
+@pytest.mark.parametrize(
+	"nothing_reaches", [pytest.param("00bf", id="nop"), pytest.param("0120", id="movs r0, #1")]
+)
+def test_no_ops_before_the_last_block_are_not_padding(nothing_reaches: str) -> None:
+	"""``f: cbz r0, 2f; b returns; 2: bl stops; b 1f; nothing_reaches; 1: movs r0, #1; nop; ...``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x10), ("next", 0x1010, 4), ("returns", 0x1014, 2), ("stops", 0x1016, 2)),
+		sections={
+			0x1000: bytes.fromhex(
+				f"00b1 07e0 00f007f8 00e0 {nothing_reaches} 0120 00bf 10b5 10bd 7047 fee7"
+			)
+		},
+		pointer_size=4,
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== 8
+	)
+
+
 def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -311,6 +535,51 @@ def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
 			id="into another's middle, from code only a return reaches",
 		),
 		pytest.param(
+			"push {lr}\\n adr lr, 1f + 1\\n b returns\\n 1: ldr lr, [sp], #4",
+			("256 bytes deeper",),
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into the padding after it, from code only a return reaches",
+		),
+		pytest.param(
+			"svc 0",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="past a supervisor call",
+		),
+		pytest.param(
+			"ldr r0, 1f\\n svc 0\\n 1: .word 0",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="past a supervisor call, into its literal pool",
+		),
+		pytest.param(
+			"nop\\n ldr r0, 1f\\n svc 0\\n .balign 4\\n 1: .word 0",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="past a supervisor call and padding, into its literal pool",
+		),
+		pytest.param(
+			"push {r4, lr}\\n ldr r0, 1f\\n bl returns\\n .balign 4\\n 1: .word 0",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="past a call that returns, into its literal pool",
+		),
+		pytest.param(
 			"nop\\n movw r3, :lower16:stops\\n movt r3, :upper16:stops\\n"
 			" cmp r0, #0\\n it ne\\n blxne r3",
 			("256 bytes deeper",),
@@ -335,6 +604,25 @@ def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
 			},
 			id="into code whose label is a thread's name",
 		),
+		pytest.param(
+			"push {lr}\\n cmp r0, #77\\n beq 2f\\n movw lr, #:lower16:.Lback\\n"
+			" movt lr, #:upper16:.Lback\\n orr lr, lr, #1\\n b returns\\n .Lback: b 1f\\n"
+			" 2: bl stops\\n 1: ldr lr, [sp], #4",
+			("256 bytes deeper",),
+			{"tid: 320 bytes (exception frame: 36 bytes)", "reset: 308 bytes"},
+			id="from the block after a call that never returns, which a return reaches too",
+		),
+		pytest.param(
+			"push {lr}\\n cmp r0, #77\\n beq 2f\\n movw lr, #:lower16:.Lback\\n"
+			" movt lr, #:upper16:.Lback\\n orr lr, lr, #1\\n b returns\\n 2: bl stops\\n b 1f\\n"
+			" .Lback: nop\\n 1: ldr lr, [sp], #4",
+			("256 bytes deeper",),
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="from the block after a call that never returns, through a no-op a return reaches",
+		),
 	],
 )
 def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
@@ -344,7 +632,36 @@ def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
 	observed: tuple[str, ...] | None,
 	rows: set[str],
 ) -> None:
-	elf = build_cortex_m3(
+	elf = _recorded_falls(tmp_path, f'-DFIRST="{first}"')
+	assert observed is None or tuple(run_cortex_m3(elf).stdout.splitlines()) == observed
+	stack(tmp_path, elf)
+	assert rows <= set(capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.parametrize(
+	("inlined", "observed"),
+	[
+		pytest.param("nop", ("256 bytes deeper",), id="nop"),
+		pytest.param("svc 0", None, id="supervisor call"),
+	],
+)
+def test_no_exact_row_leaves_out_what_an_inlined_noreturn_copy_runs_into(
+	tmp_path: Path,
+	capsys: pytest.CaptureFixture[str],
+	inlined: str,
+	observed: tuple[str, ...] | None,
+) -> None:
+	elf = _recorded_falls(tmp_path, f'-DINLINED="{inlined}"')
+	assert observed is None or tuple(run_cortex_m3(elf).stdout.splitlines()) == observed
+	stack(tmp_path, elf)
+	assert {
+		"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+		"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+	} <= set(capsys.readouterr().out.splitlines())
+
+
+def _recorded_falls(tmp_path: Path, *flags: str) -> Path:
+	return build_cortex_m3(
 		(FIXTURES / "recorded_falls.c",),
 		tmp_path / "image.elf",
 		"-g",
@@ -352,13 +669,10 @@ def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
 		"-fno-toplevel-reorder",
 		"-fstack-usage",
 		"-fcallgraph-info=su,da",
-		f'-DFIRST="{first}"',
 		"-Wl,--defsym=rom=0x9",
 		"-Wl,--defsym=tid=0xb",
+		*flags,
 	)
-	assert observed is None or tuple(run_cortex_m3(elf).stdout.splitlines()) == observed
-	stack(tmp_path, elf)
-	assert rows <= set(capsys.readouterr().out.splitlines())
 
 
 def test_a_recorded_functions_end_is_where_its_code_ends_whatever_its_symbol_is_called(

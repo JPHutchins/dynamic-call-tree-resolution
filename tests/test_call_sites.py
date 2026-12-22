@@ -509,24 +509,26 @@ def test_a_call_only_an_entered_middle_makes_keeps_its_target(f: str) -> None:
 
 
 @pytest.mark.parametrize(
-	("last", "targets"),
+	("before", "noreturn", "targets"),
 	[
-		pytest.param("00bf00bf", set[int](), id="bytes nothing loads"),
-		pytest.param("dff80400", {0x3001}, id="a word it loads"),
+		pytest.param("00bf00bf", True, set[int](), id="bytes nothing loads"),
+		pytest.param("dff80400", True, {0x3001}, id="a word it loads, declared to never return"),
+		pytest.param("dff80400", False, set[int](), id="a word it loads"),
 	],
 )
 def test_the_function_after_marked_bytes_is_entered_with_nothing_known(
-	last: str, targets: set[int]
+	before: str, noreturn: bool, targets: set[int]
 ) -> None:
-	"""``before: nop; nop; last; .word 0; next: bx r0``, and a call of ``next`` with ``r0`` known."""
+	"""``before; nop; nop; .word 0, 0; next: bx r0``, and a call of ``next`` with ``r0`` known."""
 	(site,) = extract_call_sites(
 		build_program(
 			Machine.EM_ARM,
 			(("before", 0x1000, 0x10), ("next", 0x1010, 2), ("caller", 0x1012, 8)),
 			sections={
-				0x1000: bytes.fromhex(f"{last} 00bf00bf 00000000 00000000 0047 43f20100 fff7fbff")
+				0x1000: bytes.fromhex(f"{before} 00bf00bf 00000000 00000000 0047 43f20100 fff7fbff")
 			},
 			pointer_size=4,
+			never_returns=frozenset({0x1000}) if noreturn else frozenset(),
 			data_in_code=((0x1008, 0x1010),),
 		)
 	)
@@ -635,6 +637,109 @@ def test_a_site_only_the_fall_through_out_of_an_inlined_noreturn_copy_reaches_is
 	assert [
 		(site.site_address, isinstance(site.target, Dead)) for site in extract_call_sites(program)
 	] == [(0x1004, dead)]
+
+
+@pytest.mark.parametrize(
+	("copy", "dead"),
+	[
+		pytest.param("00bf 00df", False, id="svc"),
+		pytest.param("00df 00bf", False, id="svc, then code"),
+		pytest.param("00be 00bf", False, id="bkpt, then code"),
+		pytest.param("00bf 00bf", True, id="no trap"),
+	],
+)
+def test_a_trap_that_can_return_keeps_the_path_out_of_an_inlined_noreturn_copy(
+	copy: str, dead: bool
+) -> None:
+	"""``f: copy; blx r3; bx lr``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("f", 0x1000, 8),),
+			sections={0x1000: bytes.fromhex(f"{copy} 9847 7047")},
+			pointer_size=4,
+			noreturn_inlines=(((0x1000, 0x1004),),),
+		)
+	)
+	assert isinstance(site.target, Dead) == dead
+
+
+@pytest.mark.parametrize(
+	("nothing_reaches", "dead"),
+	[
+		pytest.param("01e0", False, id="b 1f"),
+		pytest.param("00bf", True, id="nop, then the call"),
+	],
+)
+def test_a_site_after_a_call_that_never_returns_is_alive_if_code_nothing_reaches_goes_there(
+	nothing_reaches: str, dead: bool
+) -> None:
+	"""``f: cbz r0, 2f; bx lr; nothing_reaches; 2: bl stops; 1: blx r3; bx lr; nop; stops: b .``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("f", 0x1000, 0xE), ("stops", 0x1010, 2)),
+			sections={
+				0x1000: bytes.fromhex(f"08b1 7047 {nothing_reaches} 00f003f8 9847 7047 00bf fee7")
+			},
+			pointer_size=4,
+		)
+	)
+	assert isinstance(site.target, Dead) == dead
+
+
+def test_a_function_only_code_nothing_reaches_calls_starts_from_unknown_arguments_too() -> None:
+	"""One of two calls of ``g`` is behind a call that never returns, where a return may go too.
+
+	``f: cbz r0, 2f; bx lr; b 1f; 2: bl stops; 1: bl g; bx lr``;
+	``g: push {lr}; blx r0; pop {pc}``; ``passes: movw r0, #0x3001; bl g; b .``.
+	"""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(
+				("f", 0x1000, 0x10),
+				("g", 0x1010, 6),
+				("passes", 0x1018, 10),
+				("stops", 0x1022, 2),
+			),
+			sections={
+				0x1000: bytes.fromhex(
+					"08b1 7047 01e0 00f00cf8 00f001f8 7047 00b5 8047 00bd 00bf 43f20100 fff7f8ff fee7 fee7"
+				)
+			},
+			pointer_size=4,
+		)
+	)
+	assert isinstance(site.target, Top)
+
+
+def test_an_inlined_noreturn_copy_ends_the_path_in_x86_code() -> None:
+	"""``f: nop; nop; call *%rax; ret``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_X86_64,
+			(("f", 0x1000, 5),),
+			sections={0x1000: bytes.fromhex("9090 ffd0 c3")},
+			noreturn_inlines=(((0x1000, 0x1002),),),
+		)
+	)
+	assert isinstance(site.target, Dead)
+
+
+def test_a_site_only_a_decided_against_branch_reaches_is_dead_in_a_function_that_calls_itself() -> (
+	None
+):
+	"""``f: movs r0, #0; cbz r0, 1f; blx r3; 1: cbz r1, 2f; bl f; 2: bx lr``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("f", 0x1000, 14),),
+			sections={0x1000: bytes.fromhex("0020 00b1 9847 09b1 fff7faff 7047")},
+			pointer_size=4,
+		)
+	)
+	assert isinstance(site.target, Dead)
 
 
 def test_a_loop_that_ends_an_inlined_noreturn_copy_and_its_function_keeps_its_back_edge() -> None:

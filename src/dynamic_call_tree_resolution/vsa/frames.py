@@ -242,14 +242,16 @@ def _fall(
 ) -> _Point | None:
 	state = states.get(block.start)
 	return (
-		_Point(
+		None
+		if falls is None
+		else _Point(None, _Lost())
+		if state is None
+		else _Point(
 			reduce(partial(transfer, context), block.instructions, state).sp_offsets.get(
 				SP_REGISTERS[context.program.machine][0]
 			),
 			_Callee(start=falls) if falls in starts else _Lost(),
 		)
-		if state is not None and falls is not None
-		else None
 	)
 
 
