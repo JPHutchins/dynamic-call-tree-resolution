@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from salix import replace
 
 from dynamic_call_tree_resolution import (
 	Address,
@@ -365,7 +366,9 @@ def test_typeless_vector_table_resolves_element_by_element(fixture_elfs: dict[st
 def test_the_object_index_finds_the_object_a_scan_of_every_object_finds(
 	zephyr_fixtures: Path, image: str
 ) -> None:
-	program = load(zephyr_fixtures / image / "zephyr" / "zephyr.elf")
+	program = _with_objects_overlapping_the_largest(
+		load(zephyr_fixtures / image / "zephyr" / "zephyr.elf")
+	)
 	index = object_index(program)
 	addresses = sorted(frozenset(flatmap(_start_last_and_end, program.objects.values())))
 	assert [
@@ -377,6 +380,34 @@ def test_the_object_index_finds_the_object_a_scan_of_every_object_finds(
 		object_covering(program, Address(address)) != _lowest_start_covering(program, address)
 		for address in addresses
 	)
+
+
+def _with_objects_overlapping_the_largest(program: Program) -> Program:
+	largest = max(program.objects.values(), key=_object_size)
+	first = _eighths_of(largest, start=2, length=3)
+	last = _eighths_of(largest, start=3, length=1)
+	crossing = _eighths_of(largest, start=7, length=2)
+	return replace(
+		program,
+		objects={
+			first.address: first,
+			**program.objects,
+			last.address: last,
+			crossing.address: crossing,
+		},
+	)
+
+
+def _eighths_of(data_object: DataObject, *, start: int, length: int) -> DataObject:
+	return replace(
+		data_object,
+		address=Address(data_object.address + data_object.size * start // 8),
+		size=data_object.size * length // 8,
+	)
+
+
+def _object_size(data_object: DataObject) -> int:
+	return data_object.size
 
 
 def _start_last_and_end(data_object: DataObject) -> tuple[int, ...]:

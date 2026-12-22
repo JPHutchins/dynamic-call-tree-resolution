@@ -367,6 +367,43 @@ def test_load_objects(fixture_elfs: dict[str, Path]) -> None:
 	assert program.sections
 
 
+@pytest.mark.image
+@pytest.mark.parametrize(
+	("operations", "second_type"),
+	[
+		pytest.param(".byte 0x9f", None, id="stack_value"),
+		pytest.param(".byte 0x94, 1, 0x31, 0x1e, 0x30, 0x22, 0x9f", None, id="deref_size"),
+		pytest.param(".byte 0x23, 1, 0x94, 1, 0x31, 0x1e, 0x9f", None, id="plus_uconst_deref_size"),
+		pytest.param(".byte 0x23; .uleb128 second - first", "int", id="plus_uconst"),
+	],
+)
+def test_a_computed_location_hides_no_object_and_a_merged_variable_is_at_its_offset(
+	tmp_path: Path, operations: str, second_type: str | None
+) -> None:
+	program = load(_object_location_image(tmp_path, f".byte 0x03; .4byte first; {operations}"))
+	(first,) = (item for item in program.objects.values() if item.name == "first")
+	(second,) = (item for item in program.objects.values() if item.name == "second")
+	assert (first.type_name, first.size) == ("int", 4)
+	assert (second.type_name, second.size, second.address - first.address) == (second_type, 4, 0x90)
+
+
+@pytest.mark.image
+def test_a_variable_of_a_merged_block_the_linker_dropped_is_no_object(tmp_path: Path) -> None:
+	program = load(_object_location_image(tmp_path, ".byte 0x03; .4byte 0; .byte 0x23, 0x24"))
+	assert (program.objects[Address(0)].name, Address(0x24) in program.objects) == (
+		"vectors",
+		False,
+	)
+
+
+def _object_location_image(directory: Path, second_location: str) -> Path:
+	return build_cortex_m3(
+		(FIXTURES / "reproducers" / "object_location.S",),
+		directory / "image.elf",
+		f"-DSECOND_LOCATION={second_location}",
+	)
+
+
 def test_load_rejects_relocatable_objects(fixture_elfs: dict[str, Path]) -> None:
 	with pytest.raises(ValueError, match="ET_REL"):
 		load(fixture_elfs["object"])
