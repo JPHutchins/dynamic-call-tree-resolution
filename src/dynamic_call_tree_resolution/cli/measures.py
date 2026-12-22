@@ -5,7 +5,7 @@
 
 from collections import Counter
 from functools import partial
-from itertools import chain
+from itertools import chain, groupby
 from typing import TYPE_CHECKING, Final, assert_never
 
 from salix import Struct
@@ -16,6 +16,7 @@ from dynamic_call_tree_resolution.call_sites import (
 )
 from dynamic_call_tree_resolution.callgraph import (
 	CallEdge,
+	CallPair,
 	EdgeKind,
 	edge_nodes,
 )
@@ -117,23 +118,27 @@ def recorded_exits(
 	resolution: ProgramResolution,
 	edges: tuple[CallEdge, ...],
 	frames: tuple[StackUsage, ...],
+	own_stacks: frozenset[str],
 ) -> tuple[CallEdge, ...]:
 	"""Where functions with a ``.su`` record run past their end, or branch to no function's start.
 
 	An address no function starts at becomes a node without a frame, so nothing bounds it.
 	"""
 	framed = frozenset(frame_key(frame.function) for frame in frames)
+	recorded = frozenset(
+		CallPair(caller=frame_key(edge.caller), callee=edge.callee) for edge in edges
+	)
 	return tuple(
 		flatmap(
 			partial(
 				_exit_edges,
 				image,
 				resolution,
-				_label_names(
+				_labels_by_address(
 					image.program,
-					frozenset(edge.callee for edge in edges),
-					framed | frozenset(map(frame_key, image.names.values())),
+					framed | own_stacks | frozenset(map(frame_key, image.names.values())),
 				),
+				recorded,
 			),
 			(
 				start
@@ -144,26 +149,39 @@ def recorded_exits(
 	)
 
 
-def _label_names(
-	program: Program, called: frozenset[str], functions: frozenset[str]
-) -> dict[Address, str]:
-	"""One label for each address, one that a ``.ci`` record calls if any, and never a function's."""
-	usable = sorted(
-		(label for label in program.labels if frame_key(label) not in functions), reverse=True
-	)
+def _labels_by_address(
+	program: Program, other_nodes: frozenset[str]
+) -> dict[Address, tuple[str, ...]]:
+	"""The labels at each address that name no other node of the stack graph."""
+
+	def address(label: str) -> Address:
+		return normalized(program.labels[label], program.machine)
+
 	return {
-		normalized(program.labels[label], program.machine): label
-		for label in sorted(usable, key=called.__contains__)
+		start: tuple(group)
+		for start, group in groupby(
+			sorted(
+				sorted(label for label in program.labels if frame_key(label) not in other_nodes),
+				key=address,
+			),
+			key=address,
+		)
 	}
 
 
 def _exit_edges(
-	image: Image, resolution: ProgramResolution, labels: Mapping[Address, str], start: Address
+	image: Image,
+	resolution: ProgramResolution,
+	labels: Mapping[Address, tuple[str, ...]],
+	recorded: frozenset[CallPair],
+	start: Address,
 ) -> Iterator[CallEdge]:
 	return (
 		CallEdge(
 			caller=image.names[start],
-			callee=_symbolized(image, labels, address),
+			callee=_symbolized(
+				image, _called_first(recorded, image.names[start], labels.get(address, ())), address
+			),
 			kind=EdgeKind.BINARY,
 		)
 		for address in chain(
@@ -173,16 +191,35 @@ def _exit_edges(
 	)
 
 
-def _symbolized(image: Image, labels: Mapping[Address, str], address: Address) -> str:
+def _called_first(
+	recorded: frozenset[CallPair], caller: str, labels: tuple[str, ...]
+) -> str | None:
+	"""The label the caller's own record calls, or else any."""
+	return next(
+		chain(
+			(
+				label
+				for label in labels
+				if CallPair(caller=frame_key(caller), callee=label) in recorded
+			),
+			labels,
+		),
+		None,
+	)
+
+
+def _symbolized(image: Image, label: str | None, address: Address) -> str:
 	match max((start for start in image.names if start <= address), default=None):
 		case start if start == address:
 			return image.names[address]
-		case _ if address in labels:
-			return labels[address]
+		case _ if label is not None:
+			return label
 		case None:
 			return f"{address:#x}"
-		case start:
+		case int() as start:
 			return f"{image.names[start]}+{address - start:#x}"
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
 def _start_edges(

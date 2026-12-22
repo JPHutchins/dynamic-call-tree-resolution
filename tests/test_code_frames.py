@@ -326,6 +326,15 @@ def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
 			},
 			id="into code below every function",
 		),
+		pytest.param(
+			"b tid",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into code whose label is a thread's name",
+		),
 	],
 )
 def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
@@ -345,6 +354,7 @@ def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
 		"-fcallgraph-info=su,da",
 		f'-DFIRST="{first}"',
 		"-Wl,--defsym=rom=0x9",
+		"-Wl,--defsym=tid=0xb",
 	)
 	assert observed is None or tuple(run_cortex_m3(elf).stdout.splitlines()) == observed
 	stack(tmp_path, elf)
@@ -403,6 +413,17 @@ def test_an_assumed_frame_bounds_a_recorded_call_of_code_without_a_symbol_type(
 	} <= set(capsys.readouterr().out.splitlines())
 
 
+def test_a_recorded_call_keeps_the_name_it_uses_for_code_with_two(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	stack(
+		tmp_path,
+		_recorded_paths(tmp_path, "-DALIAS", "-Wl,--defsym=rom_alias=0x30001"),
+		assume_frame=("rom_function=64",),
+	)
+	assert "calls_rom: 72 bytes (assumed frame: 1)" in capsys.readouterr().out.splitlines()
+
+
 def test_a_call_of_what_every_declaration_says_never_returns_ends_the_path(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -421,6 +442,13 @@ def test_a_call_of_what_every_declaration_says_never_returns_ends_the_path(
 			2,
 			id="another unit's static function",
 		),
+		pytest.param(("-DWEAK_DEFINITION",), "0x30101", 1, id="a replaced function that returns"),
+		pytest.param(
+			("-DALIAS", "-Wl,--defsym=rom_alias=0x30101"),
+			"0x30101",
+			2,
+			id="another symbol there that may return",
+		),
 		pytest.param((), "after_reset+0", 1, id="a label at a function that returns"),
 		pytest.param((), "0x15", 2, id="a label inside a function"),
 	],
@@ -432,7 +460,10 @@ def test_a_call_that_may_come_back_keeps_the_path_after_it(
 	reset: str,
 	unmeasured: int,
 ) -> None:
-	stack(tmp_path, _recorded_paths(tmp_path, *flags, reset=reset))
+	elf = _recorded_paths(tmp_path, *flags, reset=reset)
+	program = load(elf)
+	assert program.never_returns <= {address & ~1 for address in program.functions}
+	stack(tmp_path, elf)
 	assert (
 		f"ends_in_reset: unbounded, at least 8 bytes (unmeasured: {unmeasured})"
 		in capsys.readouterr().out.splitlines()

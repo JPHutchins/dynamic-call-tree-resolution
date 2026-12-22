@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from itertools import groupby
+from itertools import filterfalse, groupby
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, assert_never
 
@@ -165,32 +165,35 @@ def codeless_never_returns(
 	sections: tuple[Span, ...],
 	machine: Machine,
 ) -> frozenset[Address]:
-	"""Where the symbols are that the image has no code for and every declaration says never return."""
+	"""Where the image has no code, and every symbol there is declared to never return.
+
+	A name that DWARF also gives a function that may return doesn't count.
+	"""
 	if dwarf is None or symtab is None:
 		return frozenset()
-	declared = tuple(filter(_declares_external_function, every_die(dwarf)))
-	names = frozenset(map(die_name, filter(noreturn, declared))) - frozenset(
-		die_name(die) for die in declared if not noreturn(die)
+	external = tuple(filter(_is_external_function, every_die(dwarf)))
+	names = frozenset(map(die_name, filter(noreturn, external))) - frozenset(
+		die_name(die) for die in external if not noreturn(die)
 	)
+
+	def starts(symbols: Iterable[Symbol]) -> frozenset[Address]:
+		return frozenset(_code_start(Address(symbol["st_value"]), machine) for symbol in symbols)
+
+	def promised(symbol: Symbol) -> bool:
+		return symbol.name in names and symbol["st_info"]["bind"] != "STB_LOCAL"
+
+	defined = tuple(symbol for symbol in symtab.iter_symbols() if symbol["st_shndx"] != "SHN_UNDEF")
 	return frozenset(
-		_code_start(Address(symbol["st_value"]), machine)
-		for symbol in symtab.iter_symbols()
-		if symbol.name in names
-		and symbol["st_info"]["bind"] != "STB_LOCAL"
-		and symbol["st_shndx"] != "SHN_UNDEF"
-		and not any(symbol["st_value"] in section for section in sections)
-	) - frozenset(_code_start(address, machine) for address in functions)
-
-
-def _declares_external_function(die: DIE) -> bool:
-	return (
-		die.tag == "DW_TAG_subprogram"
-		and {
-			"DW_AT_external",
-			"DW_AT_declaration",
-		}
-		<= die.attributes.keys()
+		start
+		for start in starts(filter(promised, defined))
+		- starts(filterfalse(promised, defined))
+		- frozenset(_code_start(address, machine) for address in functions)
+		if not any(start in section for section in sections)
 	)
+
+
+def _is_external_function(die: DIE) -> bool:
+	return die.tag == "DW_TAG_subprogram" and "DW_AT_external" in die.attributes
 
 
 def noreturn(die: DIE) -> bool:

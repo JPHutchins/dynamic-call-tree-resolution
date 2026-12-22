@@ -191,7 +191,17 @@ def expand_from_elf(
 	unrecorded = unrecorded_sites(image, resolution.sites, (*in_image_edges, *register.edges))
 	graph_edges = (*artifacts.edges, *register.edges, *unrecorded)
 	complete = resolved_callers(image, resolution.sites, candidates.targets_by_caller, graph_edges)
-	exits = recorded_exits(image, resolution, in_image_edges, artifacts.frames)
+	nodes = stack_nodes(image, model)
+	thread_names = frozenset(thread.name for thread in model.threads) | frozenset(
+		thread.name for thread in model.system_threads
+	)
+	exits = recorded_exits(
+		image,
+		resolution,
+		in_image_edges,
+		artifacts.frames,
+		thread_names | frozenset(frame.function for frame in nodes.frames),
+	)
 	expanded = (
 		*expand_indirect_calls(
 			graph_edges,
@@ -209,7 +219,6 @@ def expand_from_elf(
 		(*in_image_edges, *exits, *binary, *register.edges),
 		(*artifacts.frames, *register.frames),
 	)
-	nodes = stack_nodes(image, model)
 	code = code_measures(
 		image,
 		measure,
@@ -228,8 +237,7 @@ def expand_from_elf(
 			*register.frames,
 			*code.frames,
 		),
-		threads=frozenset(thread.name for thread in model.threads)
-		| frozenset(thread.name for thread in model.system_threads),
+		threads=thread_names,
 		hardware_roots=hardware_roots,
 		exceptions=exceptions,
 		priority_levels=exception_priority_levels(image.elf, exceptions),

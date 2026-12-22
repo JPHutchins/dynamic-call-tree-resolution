@@ -11,6 +11,17 @@ void rom_reset(void);
 [[noreturn, gnu::noinline, gnu::used]] static void rom_reset(void) {
 	for (;;) {}
 }
+#elif defined(WEAK_DEFINITION)
+[[gnu::weak]] void rom_reset(void) {
+	observe("reset");
+}
+#elif defined(ALIAS)
+void rom_alias(void);
+
+[[gnu::used]] void calls_alias(void) {
+	rom_alias();
+	observe("alias");
+}
 #elif defined(LOCAL_LABEL)
 __asm__(".set rom_reset, 0x30201");
 #endif
