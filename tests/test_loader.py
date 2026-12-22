@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import re
 import struct
 import subprocess
-from collections import Counter
+from collections import Counter, deque
 from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,6 +41,7 @@ from dynamic_call_tree_resolution.loader import (
 	defined_function_names,
 	line_locations,
 )
+from dynamic_call_tree_resolution.loader.dwarf import every_die
 from dynamic_call_tree_resolution.model import (
 	ArmCore,
 	ArmProfile,
@@ -55,8 +57,10 @@ from tests.programs import span
 from tests.toolchains import FIXTURES, build_cortex_a15, build_cortex_m3, host_cc
 
 if TYPE_CHECKING:
-	from collections.abc import Mapping
+	from collections.abc import Callable, Mapping
 	from enum import IntEnum
+
+	from elftools.dwarf.die import DIE
 
 
 def test_load_functions_from_dwarf_and_symtab(fixture_elfs: dict[str, Path]) -> None:
@@ -106,6 +110,57 @@ def test_a_dwarf_3_image_sizes_its_functions_as_dwarf_4_does(
 	} == {
 		function.name: function.size for function in load(fixture_elfs["dwarf4"]).functions.values()
 	}
+
+
+class _Entry(Struct):
+	offset: int
+	tag: str | int | None
+
+
+def _entry(die: DIE) -> _Entry:
+	return _Entry(die.offset, die.tag)
+
+
+def _entry_once_its_children_are_read(die: DIE) -> _Entry:
+	deque(die.iter_children(), maxlen=0)
+	return _entry(die)
+
+
+@pytest.mark.parametrize("entry", [_entry, _entry_once_its_children_are_read])
+def test_every_die_walks_each_entry_once_in_the_order_readelf_lists_them(
+	tmp_path: Path, entry: Callable[[DIE], _Entry]
+) -> None:
+	assembly = tmp_path / "childless_unit.s"
+	assembly.write_text('.section .note.GNU-stack,"",%progbits\n.text\nspin:\n\tnop\n')
+	elf = tmp_path / "units.elf"
+	subprocess.run(
+		host_cc(
+			"-g",
+			"-no-pie",
+			*map(str, (FIXTURES / "multi_use.c", assembly, FIXTURES / "multi_def.c")),
+			"-o",
+			str(elf),
+		),
+		check=True,
+		capture_output=True,
+	)
+	with elf.open("rb") as stream:
+		dwarf = ELFFile(stream).get_dwarf_info(relocate_dwarf_sections=False)
+		walked = list(map(entry, every_die(dwarf)))
+		units_have_children = {unit.get_top_DIE().has_children for unit in dwarf.iter_CUs()}
+	assert (walked, units_have_children) == (_listed_entries(elf), {True, False})
+
+
+def _listed_entries(elf: Path) -> list[_Entry]:
+	listing = subprocess.run(
+		["readelf", "--debug-dump=info", str(elf)], check=True, capture_output=True, text=True
+	).stdout
+	return [
+		_Entry(int(line["offset"], 16), line["tag"])
+		for line in re.finditer(
+			r"^ <\w+><(?P<offset>\w+)>: Abbrev Number: \d+ \((?P<tag>\w+)\)$", listing, re.MULTILINE
+		)
+	]
 
 
 @pytest.mark.image

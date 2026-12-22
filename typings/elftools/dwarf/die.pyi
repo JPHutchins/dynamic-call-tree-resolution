@@ -11,10 +11,11 @@ class AttributeValue:
 	indirection_length: int
 
 class DIE:
-	tag: str
+	tag: str | int | None
 	cu: CompileUnit
 	offset: int
 	attributes: dict[str, AttributeValue]
-	has_children: bool
+	has_children: bool | None
 	def get_DIE_from_attribute(self, name: str) -> DIE: ...
+	def is_null(self) -> bool: ...
 	def iter_children(self) -> Iterator[DIE]: ...
