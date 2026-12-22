@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, assert_never
-
-from salix import replace
+from itertools import chain, groupby
+from typing import TYPE_CHECKING, Protocol, assert_never
 
 from dynamic_call_tree_resolution.loader.dwarf import (
 	BLOCK_FORMS,
@@ -27,6 +26,12 @@ from dynamic_call_tree_resolution.loader.layouts import (
 	pointee_kind,
 	strip_qualifiers,
 )
+from dynamic_call_tree_resolution.loader.ownership import (
+	DataSymbol,
+	PlacedVariable,
+	symbol_size,
+	undropped,
+)
 from dynamic_call_tree_resolution.model import (
 	Address,
 	DataObject,
@@ -34,7 +39,7 @@ from dynamic_call_tree_resolution.model import (
 )
 
 if TYPE_CHECKING:
-	from collections.abc import Mapping
+	from collections.abc import Iterable, Mapping
 
 	from elftools.dwarf.die import DIE
 	from elftools.dwarf.dwarfinfo import DWARFInfo
@@ -43,34 +48,37 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.model import ByteOrder
 
 
-def objects_from_symtab(symtab: SymbolTableSection | None) -> dict[Address, DataObject]:
-	if symtab is None:
-		return {}  # pragma: no cover
-	objects: dict[Address, DataObject] = {}
-	for symbol in symtab.iter_symbols():
-		if symbol["st_info"]["type"] != "STT_OBJECT":
-			continue
-		if symbol["st_shndx"] == "SHN_UNDEF":
-			continue  # pragma: no cover
-		if symbol["st_shndx"] == "SHN_ABS":
-			continue
-		address = Address(symbol["st_value"])
-		if objects.get(address) is None or symbol["st_size"] > objects[address].size:
-			objects[address] = DataObject(
-				name=symbol.name,
-				address=address,
-				size=symbol["st_size"],
-				type_name=None,
-				signature=None,
-			)
-	return objects
+class _Placed(Protocol):
+	@property
+	def address(self) -> Address: ...
+
+
+def objects_from_symtab(
+	symtab: SymbolTableSection | None,
+) -> dict[Address, tuple[DataSymbol, ...]]:
+	symbols = (
+		DataSymbol(
+			name=symbol.name,
+			address=Address(symbol["st_value"]),
+			size=symbol["st_size"],
+			is_object=symbol["st_info"]["type"] == "STT_OBJECT",
+		)
+		for symbol in (symtab.iter_symbols() if symtab is not None else ())
+		if symbol["st_info"]["type"] in ("STT_OBJECT", "STT_NOTYPE")
+		and symbol["st_shndx"] not in ("SHN_UNDEF", "SHN_ABS")
+	)
+	return _by_address(sorted(symbols, key=_untyped))
+
+
+def _untyped(symbol: DataSymbol) -> bool:
+	return not symbol.is_object
 
 
 def objects_from_dwarf(
 	dwarf: DWARFInfo | None,
 	pointer_size: int,
 	byte_order: ByteOrder,
-) -> dict[Address, DataObject]:
+) -> dict[Address, tuple[PlacedVariable, ...]]:
 	if dwarf is None:
 		return {}
 	defined = (
@@ -80,19 +88,34 @@ def objects_from_dwarf(
 		and "DW_AT_declaration" not in die.attributes
 		and "DW_AT_name" in die.attributes
 	)
-	located = (_data_object(die, pointer_size, byte_order) for die in defined)
-	return {data_object.address: data_object for data_object in located if data_object is not None}
+	located = (_placed_variable(die, pointer_size, byte_order) for die in defined)
+	return _by_address(variable for variable in located if variable is not None)
 
 
-def _data_object(die: DIE, pointer_size: int, byte_order: ByteOrder) -> DataObject | None:
+def _by_address[T: _Placed](items: Iterable[T]) -> dict[Address, tuple[T, ...]]:
+	placed = tuple(items)
+	groups = {
+		address: tuple(group)
+		for address, group in groupby(sorted(placed, key=_address_of), key=_address_of)
+	}
+	return {item.address: groups[item.address] for item in placed}
+
+
+def _address_of(placed: _Placed) -> Address:
+	return placed.address
+
+
+def _placed_variable(die: DIE, pointer_size: int, byte_order: ByteOrder) -> PlacedVariable | None:
 	address = _location_address(die, pointer_size, byte_order)
+	linkage_name = die.attributes.get("DW_AT_linkage_name")
 	return (
-		DataObject(
+		PlacedVariable(
 			name=string_value(die.attributes["DW_AT_name"]),
+			linkage_name=string_value(linkage_name) if linkage_name is not None else None,
 			address=address,
-			size=_byte_size_of(die),
 			type_name=layout_name(die_type(die)),
 			signature=_object_signature(die),
+			size=_byte_size_of(die),
 		)
 		if address is not None
 		else None
@@ -152,18 +175,47 @@ def types_of_declarations(dwarf: DWARFInfo | None) -> dict[str, str]:
 
 
 def merge_objects(
-	symtab_objects: dict[Address, DataObject],
-	dwarf_objects: dict[Address, DataObject],
+	symbols: Mapping[Address, tuple[DataSymbol, ...]],
+	variables: Mapping[Address, tuple[PlacedVariable, ...]],
 	declaration_types: Mapping[str, str],
 ) -> dict[Address, DataObject]:
-	merged = dict(dwarf_objects)
-	for address, data_object in symtab_objects.items():
-		if address not in merged:
-			merged[address] = data_object
-		if merged[address].type_name is None and data_object.name in declaration_types:
-			merged[address] = replace(
-				merged[address], type_name=declaration_types[data_object.name]
-			)
-		if data_object.size > merged[address].size:
-			merged[address] = replace(merged[address], size=data_object.size)
-	return merged
+	symbol_objects = {
+		address: _symbol_object(max(here, key=symbol_size), declaration_types)
+		for address, here in _by_address(
+			symbol for symbol in chain.from_iterable(symbols.values()) if symbol.is_object
+		).items()
+	}
+	placed = _by_address(
+		chain.from_iterable(undropped(symbols, here) for here in variables.values())
+	)
+	return {
+		**{
+			address: _placed_object(here[-1], symbol_objects.get(address))
+			for address, here in placed.items()
+		},
+		**{
+			address: symbol_object
+			for address, symbol_object in symbol_objects.items()
+			if address not in placed
+		},
+	}
+
+
+def _placed_object(variable: PlacedVariable, symbol_object: DataObject | None) -> DataObject:
+	return DataObject(
+		name=variable.name,
+		address=variable.address,
+		size=max(variable.size, symbol_object.size if symbol_object is not None else 0),
+		type_name=variable.type_name,
+		signature=variable.signature,
+	)
+
+
+def _symbol_object(symbol: DataSymbol, declaration_types: Mapping[str, str]) -> DataObject:
+	return DataObject(
+		name=symbol.name,
+		address=symbol.address,
+		size=symbol.size,
+		type_name=declaration_types.get(symbol.name),
+		signature=None,
+	)

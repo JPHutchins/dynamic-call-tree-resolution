@@ -62,6 +62,8 @@ if TYPE_CHECKING:
 
 	from elftools.dwarf.die import DIE
 
+	from dynamic_call_tree_resolution import Program
+
 
 def test_load_functions_from_dwarf_and_symtab(fixture_elfs: dict[str, Path]) -> None:
 	names = {function.name for function in load(fixture_elfs["pie"]).functions.values()}
@@ -394,6 +396,31 @@ def test_a_variable_of_a_merged_block_the_linker_dropped_is_no_object(tmp_path: 
 		"vectors",
 		False,
 	)
+
+
+@pytest.fixture(scope="module")
+def shared_addresses(tmp_path_factory: pytest.TempPathFactory) -> Program:
+	return load(
+		build_cortex_m3(
+			(FIXTURES / "reproducers" / "shared_addresses.c",),
+			tmp_path_factory.mktemp("shared_addresses") / "image.elf",
+			"-g",
+			"-gstrict-dwarf",
+			"-O2",
+			"-ffunction-sections",
+			"-fdata-sections",
+			"-Wl,--gc-sections,--sort-section=name",
+		)
+	)
+
+
+@pytest.mark.image
+def test_a_variable_the_linker_dropped_does_not_hide_the_vector_table(
+	shared_addresses: Program,
+) -> None:
+	table = shared_addresses.objects[Address(0)]
+	assert (table.name, table.type_name) == ("vectors", "struct vector_table")
+	assert "dropped" not in {item.name for item in shared_addresses.objects.values()}
 
 
 def _object_location_image(directory: Path, second_location: str) -> Path:
