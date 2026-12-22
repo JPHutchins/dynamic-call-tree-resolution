@@ -31,6 +31,7 @@ from dynamic_call_tree_resolution.stack_usage import StackUsage
 
 if TYPE_CHECKING:
 	from collections.abc import Iterable, Mapping
+	from collections.abc import Set as AbstractSet
 
 
 def stack_graph(
@@ -85,18 +86,24 @@ def stack_graph(
 		roots=tuple(
 			sorted(
 				(root_adjacency.keys() - root_callees)
-				| (
-					{
-						frame_key(record.function)
-						for record in map(_record, frames_tuple)
-						if record is not None
-					}
-					- root_graph_nodes
-				)
+				| _uncalled_records(frames_tuple, adjacency, root_graph_nodes)
 				| frozenset(map(frame_key, hardware_roots))
 			)
 		),
 	)
+
+
+def _uncalled_records(
+	frames: tuple[Frame, ...],
+	adjacency: Mapping[str, frozenset[str]],
+	called: AbstractSet[str],
+) -> frozenset[str]:
+	"""The recorded functions no edge names, as the graph names those that call."""
+	uncalled = {
+		frame_key(record.function) for record in map(_record, frames) if record is not None
+	} - called
+	callers = frozenset(caller for caller in adjacency if frame_key(caller) in uncalled)
+	return callers | (uncalled - frozenset(map(frame_key, callers)))
 
 
 _NARROWED: Final = {

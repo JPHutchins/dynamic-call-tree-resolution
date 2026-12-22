@@ -310,6 +310,22 @@ def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
 			},
 			id="into another's middle, from code only a return reaches",
 		),
+		pytest.param(
+			"nop\\n movw r3, :lower16:stops\\n movt r3, :upper16:stops\\n"
+			" cmp r0, #0\\n it ne\\n blxne r3",
+			("256 bytes deeper",),
+			{"tid: 320 bytes (exception frame: 36 bytes)", "reset: 308 bytes"},
+			id="past a conditional call of what never returns",
+		),
+		pytest.param(
+			"b rom",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into code below every function",
+		),
 	],
 )
 def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
@@ -328,6 +344,7 @@ def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
 		"-fstack-usage",
 		"-fcallgraph-info=su,da",
 		f'-DFIRST="{first}"',
+		"-Wl,--defsym=rom=0x9",
 	)
 	assert observed is None or tuple(run_cortex_m3(elf).stdout.splitlines()) == observed
 	stack(tmp_path, elf)
@@ -351,6 +368,48 @@ def test_a_recorded_functions_end_is_where_its_code_ends_whatever_its_symbol_is_
 		),
 	)
 	assert {"reset: 280 bytes", "handler: 256 bytes"} <= set(capsys.readouterr().out.splitlines())
+
+
+def _stack_of_recorded_paths(tmp_path: Path, assume_frame: tuple[str, ...] = ()) -> None:
+	stack(
+		tmp_path,
+		build_cortex_m3(
+			(FIXTURES / "recorded_paths.c",),
+			tmp_path / "image.elf",
+			"-g",
+			"-O2",
+			"-fno-toplevel-reorder",
+			"-fstack-usage",
+			"-fcallgraph-info=su,da",
+			"-Wl,--defsym=rom_function=0x30001",
+		),
+		assume_frame=assume_frame,
+	)
+
+
+def test_an_overlapping_functions_target_does_not_end_the_path_of_another(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	"""``outer`` and ``inner`` end in one call, which only ``outer`` makes to what never returns."""
+	_stack_of_recorded_paths(tmp_path)
+	assert "calls_inner: 272 bytes (measured: 1)" in capsys.readouterr().out.splitlines()
+
+
+def test_an_assumed_frame_bounds_a_recorded_call_of_code_without_a_symbol_type(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	_stack_of_recorded_paths(tmp_path, assume_frame=("rom_function=64",))
+	assert "calls_rom: 72 bytes (assumed frame: 1)" in capsys.readouterr().out.splitlines()
+
+
+def test_a_fall_that_closes_a_cycle_keeps_the_cycles_row(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	_stack_of_recorded_paths(tmp_path)
+	assert (
+		"cycle_second: unbounded, at least 264 bytes (recursion: 2)"
+		in capsys.readouterr().out.splitlines()
+	)
 
 
 def test_a_function_that_branches_through_a_register_stays_unmeasured(

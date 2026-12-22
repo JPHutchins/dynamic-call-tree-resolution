@@ -23,6 +23,7 @@ from dynamic_call_tree_resolution.model import (
 	Unreached,
 )
 from dynamic_call_tree_resolution.vsa.abi import (
+	arm_predicated,
 	is_data,
 	normalized,
 )
@@ -61,7 +62,7 @@ from dynamic_call_tree_resolution.vsa.state import NO_WRITES, join_states, top_s
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
-	from capstone import ArmCsOperand, CsOperand
+	from capstone import ArmCsOperand, CsInsn, CsOperand
 
 	from dynamic_call_tree_resolution.model import (
 		Program,
@@ -201,15 +202,21 @@ def _falls_that_return(
 	machine: Machine, graphs: Mapping[Address, FunctionGraph], sites: tuple[CallSite, ...]
 ) -> dict[Address, Address]:
 	"""Falls, but for those after a call through a register that only reaches what never returns."""
-	falls = function_falls(graphs)
-	stopped = frozenset(
-		site.site_address for site in sites if _never_comes_back(machine, graphs, site)
-	)
+	stopped = tuple(site for site in sites if _never_comes_back(machine, graphs, site))
 	return {
 		start: address
-		for start, address in falls.items()
-		if graphs[start].blocks[-1].instructions[-1].address not in stopped
+		for start, address in function_falls(graphs).items()
+		if not _stops_at(machine, start, graphs[start].blocks[-1].instructions[-1], stopped)
 	}
+
+
+def _stops_at(
+	machine: Machine, start: Address, last: CsInsn, stopped: tuple[CallSite, ...]
+) -> bool:
+	return any(
+		site.site_address == last.address and normalized(site.caller_address, machine) == start
+		for site in stopped
+	) and not arm_predicated(last)
 
 
 def _never_comes_back(

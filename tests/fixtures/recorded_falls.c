@@ -34,6 +34,10 @@ void second(void);
 	__asm__("bx lr");
 }
 
+[[noreturn, gnu::used]] void stops(void) {
+	for (;;) {}
+}
+
 /* Code without a symbol type or size, 256 bytes deep. */
 __asm__(
 	".text\n"

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.model import (
 		Address,
 		CallSite,
+		Program,
 		RtosModel,
 		SystemThread,
 		ThreadRoot,
@@ -112,7 +113,10 @@ def register_callers(
 
 
 def recorded_exits(
-	image: Image, resolution: ProgramResolution, frames: tuple[StackUsage, ...]
+	image: Image,
+	resolution: ProgramResolution,
+	edges: tuple[CallEdge, ...],
+	frames: tuple[StackUsage, ...],
 ) -> tuple[CallEdge, ...]:
 	"""Where functions with a ``.su`` record run past their end, or branch to no function's start.
 
@@ -121,7 +125,7 @@ def recorded_exits(
 	framed = frozenset(frame_key(frame.function) for frame in frames)
 	return tuple(
 		flatmap(
-			partial(_exit_edges, image, resolution),
+			partial(_exit_edges, image, resolution, _labels_called(image.program, edges)),
 			(
 				start
 				for start in sorted(resolution.falls.keys() | resolution.strays.keys())
@@ -131,7 +135,27 @@ def recorded_exits(
 	)
 
 
-def _exit_edges(image: Image, resolution: ProgramResolution, start: Address) -> Iterator[CallEdge]:
+class _LabelCall(Struct):
+	"""A call a ``.ci`` record names, of a symbol without a type."""
+
+	caller: str
+	callee: Address
+
+
+def _labels_called(program: Program, edges: tuple[CallEdge, ...]) -> frozenset[_LabelCall]:
+	return frozenset(
+		_LabelCall(
+			caller=frame_key(edge.caller),
+			callee=normalized(program.labels[edge.callee], program.machine),
+		)
+		for edge in edges
+		if edge.callee in program.labels
+	)
+
+
+def _exit_edges(
+	image: Image, resolution: ProgramResolution, recorded: frozenset[_LabelCall], start: Address
+) -> Iterator[CallEdge]:
 	return (
 		CallEdge(
 			caller=image.names[start], callee=_symbolized(image, address), kind=EdgeKind.BINARY
@@ -140,12 +164,18 @@ def _exit_edges(image: Image, resolution: ProgramResolution, start: Address) -> 
 			(resolution.falls[start],) if start in resolution.falls else (),
 			sorted(resolution.strays.get(start, frozenset())),
 		)
+		if _LabelCall(caller=frame_key(image.names[start]), callee=address) not in recorded
 	)
 
 
 def _symbolized(image: Image, address: Address) -> str:
-	base = max(start for start in image.names if start <= address)
-	return image.names[base] if base == address else f"{image.names[base]}+{address - base:#x}"
+	match max((start for start in image.names if start <= address), default=None):
+		case None:
+			return f"{address:#x}"
+		case start if start == address:
+			return image.names[start]
+		case start:
+			return f"{image.names[start]}+{address - start:#x}"
 
 
 def _start_edges(

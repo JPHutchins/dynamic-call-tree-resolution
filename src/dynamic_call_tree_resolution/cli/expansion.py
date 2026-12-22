@@ -191,7 +191,7 @@ def expand_from_elf(
 	unrecorded = unrecorded_sites(image, resolution.sites, (*in_image_edges, *register.edges))
 	graph_edges = (*artifacts.edges, *register.edges, *unrecorded)
 	complete = resolved_callers(image, resolution.sites, candidates.targets_by_caller, graph_edges)
-	exits = recorded_exits(image, resolution, artifacts.frames)
+	exits = recorded_exits(image, resolution, in_image_edges, artifacts.frames)
 	expanded = (
 		*expand_indirect_calls(
 			graph_edges,
@@ -220,7 +220,7 @@ def expand_from_elf(
 	)
 	return Expansion(
 		expanded=(*expanded, *binary, *code.edges, *threads.edges, *nodes.edges),
-		in_image_edges=(*in_image_edges, *unrecorded, *exits, *threads.edges, *nodes.edges),
+		in_image_edges=(*in_image_edges, *unrecorded, *threads.edges, *nodes.edges),
 		frames=(
 			*artifacts.frames,
 			*threads.frames,
