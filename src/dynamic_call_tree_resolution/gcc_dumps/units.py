@@ -17,7 +17,7 @@ from elftools.elf.elffile import ELFFile
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import flatmap, merged
-from dynamic_call_tree_resolution.loader.dwarf import die_name, iter_dies
+from dynamic_call_tree_resolution.loader.dwarf import die_name, every_die
 from dynamic_call_tree_resolution.loader.layouts import (
 	die_type,
 	layout_name,
@@ -217,7 +217,7 @@ def unit_types(object_path: Path) -> UnitTypes:
 		dwarf = elf.get_dwarf_info(
 			relocate_dwarf_sections=elf.get_section_by_name(".rela.debug_info") is not None
 		)
-		dies = tuple(flatmap(lambda unit: iter_dies(unit.get_top_DIE()), dwarf.iter_CUs()))
+		dies = tuple(every_die(dwarf))
 		return UnitTypes(
 			layouts=structure_layouts(dwarf),
 			typedefs=merged(map(_typedef, dies)),

@@ -5,7 +5,11 @@
 
 from __future__ import annotations
 
+from itertools import filterfalse
 from typing import TYPE_CHECKING, Final, cast
+
+from elftools.dwarf.compileunit import CompileUnit
+from elftools.dwarf.die import DIE
 
 from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.model import (
@@ -15,7 +19,7 @@ from dynamic_call_tree_resolution.model import (
 if TYPE_CHECKING:
 	from collections.abc import Iterator
 
-	from elftools.dwarf.die import DIE, AttributeValue
+	from elftools.dwarf.die import AttributeValue
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 
 
@@ -44,13 +48,7 @@ BLOCK_FORMS: Final = frozenset(
 
 
 def every_die(dwarf: DWARFInfo) -> Iterator[DIE]:
-	return flatmap(lambda unit: iter_dies(unit.get_top_DIE()), dwarf.iter_CUs())
-
-
-def iter_dies(root: DIE) -> Iterator[DIE]:
-	yield root
-	for child in root.iter_children():
-		yield from iter_dies(child)
+	return filterfalse(DIE.is_null, flatmap(CompileUnit.iter_DIEs, dwarf.iter_CUs()))
 
 
 def int_value(attribute: AttributeValue) -> int:
