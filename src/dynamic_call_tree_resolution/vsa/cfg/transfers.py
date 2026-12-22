@@ -240,6 +240,32 @@ def arm_falls_through(instruction: CsInsn, machine: Machine) -> bool:
 	)
 
 
+def runs_on(instruction: CsInsn, machine: Machine) -> bool:
+	"""Whether control can go on to the address after the instruction."""
+	match machine.family:
+		case InstructionFamily.X86:
+			return False
+		case InstructionFamily.ARM:
+			return _arm_runs_on(instruction, machine)
+		case _ as unreachable:
+			assert_never(unreachable)
+
+
+def _arm_runs_on(instruction: CsInsn, machine: Machine) -> bool:
+	branch = branch_target(instruction, machine)
+	return (
+		branch.conditional
+		if branch is not None
+		else is_data(instruction)
+		or arm_predicated(instruction)
+		or arm_falls_through(instruction, machine)
+		or not (
+			is_control_transfer(instruction, machine)
+			or arm_const.ARM_REG_PC in instruction.regs_access()[1]
+		)
+	)
+
+
 def block_ends(instruction: CsInsn, machine: Machine) -> bool:
 	return (
 		is_data(instruction)

@@ -5,18 +5,22 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from functools import partial
-from itertools import groupby
+from itertools import chain, groupby, pairwise
 from typing import TYPE_CHECKING, assert_never
 
 from capstone import arm_const
 from salix import Struct, replace
 
+from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.model import Address, InstructionFamily, Machine
 from dynamic_call_tree_resolution.vsa.abi import (
 	ARM_CALLS,
+	ARM_FATAL_TRAPS,
 	arm_predicated,
 	disassemblers,
+	is_data,
 	normalized,
 )
 from dynamic_call_tree_resolution.vsa.cfg.blocks import (
@@ -25,29 +29,33 @@ from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	FunctionGraph,
 	LeavesNoReturnInline,
 	conditional_exit,
+	every_instruction,
 	function_graph,
 	predecessors,
 	reachable_blocks,
+	returning_blocks,
 )
 from dynamic_call_tree_resolution.vsa.cfg.jump_tables import (
 	dispatches_indirectly,
 )
 from dynamic_call_tree_resolution.vsa.cfg.operands import (
-	WORD_MASK,
-	arm_operands,
-	pc_relative,
+	named_address,
 	read_memory,
 )
 from dynamic_call_tree_resolution.vsa.cfg.transfers import (
+	MemorySite,
 	RegisterSite,
+	block_ends,
 	branch_target,
 	call_target,
 	indirect_operand,
+	runs_on,
 )
 from dynamic_call_tree_resolution.vsa.links import function_extent, functions_by_start
 
 if TYPE_CHECKING:
-	from collections.abc import Iterable, Mapping
+	from collections.abc import Iterable, Iterator, Mapping, Sequence
+	from collections.abc import Set as AbstractSet
 
 	from capstone import Cs, CsInsn
 
@@ -62,25 +70,44 @@ def _function_address(function: Function) -> Address:
 def control_flow_graphs(program: Program) -> dict[Address, FunctionGraph]:
 	decoders = disassemblers(program.arm_core)
 	by_start = functions_by_start(program)
-	return _cut_noreturn_inline_exits(
+	return _keep_reached_falls(
 		program,
-		_cut_calls_that_never_return(
+		_cut_noreturn_inline_exits(
 			program,
-			{
-				start: graph
-				for start, functions in groupby(
-					sorted(program.functions.values(), key=_function_address),
-					key=partial(_code_start, program.machine),
-				)
-				if (
-					graph := _first_graph(
-						program, decoders, start, _with_extent(program, by_start, start, functions)
-					)
-				)
-				is not None
-			},
+			_cut_calls_that_never_return(
+				program,
+				_with_entries(
+					program,
+					decoders,
+					{
+						start: graph
+						for start, functions in groupby(
+							sorted(program.functions.values(), key=_function_address),
+							key=partial(_code_start, program.machine),
+						)
+						if (
+							graph := _first_graph(
+								program,
+								decoders,
+								start,
+								_with_extent(program, by_start, start, functions),
+							)
+						)
+						is not None
+					},
+				),
+			),
 		),
 	)
+
+
+def function_falls(graphs: Mapping[Address, FunctionGraph]) -> dict[Address, Address]:
+	"""Where control runs past the end of each function that lets it."""
+	return {
+		start: falls
+		for start, graph in graphs.items()
+		if (falls := graph.blocks[-1].falls) is not None
+	}
 
 
 def _with_extent(
@@ -114,16 +141,201 @@ def _first_graph(
 	)
 
 
+def _with_entries(
+	program: Program,
+	decoders: Mapping[InstructionSet, Cs],
+	graphs: Mapping[Address, FunctionGraph],
+) -> Mapping[Address, FunctionGraph]:
+	match program.machine.family:
+		case InstructionFamily.X86:
+			return graphs
+		case InstructionFamily.ARM:
+			entered = frozenset(
+				flatmap(
+					partial(_entered_addresses, program.machine, graphs.keys()), graphs.values()
+				)
+			)
+			return _split_at(program, decoders, graphs, entered) if entered else graphs
+		case _ as unreachable:
+			assert_never(unreachable)
+
+
+def _entered_addresses(
+	machine: Machine, starts: AbstractSet[Address], graph: FunctionGraph
+) -> Iterator[Address]:
+	own = frozenset(block.start for block in graph.blocks)
+	return (
+		target
+		for target in (
+			*(
+				_outside_target(block.instructions[-1], machine, own, graph)
+				for block in graph.blocks
+			),
+			graph.blocks[-1].falls,
+		)
+		if target is not None and target not in starts
+	)
+
+
+def _outside_target(
+	instruction: CsInsn, machine: Machine, own: AbstractSet[Address], graph: FunctionGraph
+) -> Address | None:
+	target = _transfer_target(instruction, machine)
+	return None if target is None or target in own or _holds_code_at(graph, target) else target
+
+
+def _transfer_target(instruction: CsInsn, machine: Machine) -> Address | None:
+	callee = call_target(instruction, machine)
+	branch = branch_target(instruction, machine)
+	return (
+		normalized(Address(callee), machine)
+		if callee is not None
+		else normalized(Address(branch.target), machine)
+		if branch is not None
+		else None
+	)
+
+
+def _holds_code_at(graph: FunctionGraph, address: Address) -> bool:
+	return any(block.start <= address <= block.instructions[-1].address for block in graph.blocks)
+
+
+def _split_at(
+	program: Program,
+	decoders: Mapping[InstructionSet, Cs],
+	graphs: Mapping[Address, FunctionGraph],
+	entered: frozenset[Address],
+) -> Mapping[Address, FunctionGraph]:
+	entries = {
+		start: inside
+		for start, graph in graphs.items()
+		if (inside := _instructions_at(entered, graph))
+	}
+	found = frozenset(chain.from_iterable(entries.values()))
+	return {
+		start: _entering(
+			program.machine,
+			found,
+			function_graph(program, decoders, start, graph.function, entries[start]) or graph
+			if start in entries
+			else graph,
+		)
+		for start, graph in graphs.items()
+	}
+
+
+def _instructions_at(addresses: frozenset[Address], graph: FunctionGraph) -> tuple[Address, ...]:
+	return tuple(
+		Address(instruction.address)
+		for instruction in every_instruction(graph.blocks)
+		if instruction.address in addresses
+	)
+
+
+def _entering(machine: Machine, entries: frozenset[Address], graph: FunctionGraph) -> FunctionGraph:
+	own = frozenset(block.start for block in graph.blocks)
+	return replace(
+		graph,
+		blocks=tuple(
+			replace(block, enters=target)
+			if (target := _outside_target(block.instructions[-1], machine, own, graph)) in entries
+			else block
+			for block in graph.blocks
+		),
+	)
+
+
+def _keep_reached_falls(
+	program: Program, graphs: Mapping[Address, FunctionGraph]
+) -> dict[Address, FunctionGraph]:
+	starts = sorted(graphs)
+	entries = frozenset(flatmap(_entries, graphs.values()))
+	kept = {
+		start: graph
+		if (falls := graph.blocks[-1].falls) is None
+		else _with_last(
+			graph,
+			replace(
+				graph.blocks[-1],
+				falls_into=falls if falls in entries else _first_start_from(program, starts, falls),
+			),
+		)
+		if _runs_past_its_end(program, graph, falls)
+		else _with_last(graph, replace(graph.blocks[-1], falls=None))
+		for start, graph in graphs.items()
+	}
+	fallen_into = frozenset(graph.blocks[-1].falls_into for graph in kept.values())
+	return {
+		start: replace(graph, fallen_into=True) if start in fallen_into else graph
+		for start, graph in kept.items()
+	}
+
+
+def _entries(graph: FunctionGraph) -> tuple[Address, ...]:
+	return graph.entries
+
+
+def _first_start_from(
+	program: Program, starts: Sequence[Address], falls: Address
+) -> Address | None:
+	following = next(iter(starts[bisect_left(starts, falls) :]), None)
+	return (
+		following
+		if following is not None
+		and (
+			following == falls
+			or any(
+				base <= falls and following < base + len(section.data)
+				for base, section in program.sections.items()
+			)
+		)
+		else None
+	)
+
+
+def _with_last(graph: FunctionGraph, last: Block) -> FunctionGraph:
+	return replace(graph, blocks=(*graph.blocks[:-1], last))
+
+
+def _runs_past_its_end(program: Program, graph: FunctionGraph, falls: Address) -> bool:
+	reachable = returning_blocks(
+		graph.blocks, (*graph.entries, *_called_blocks(program.machine, graph))
+	)
+	return graph.blocks[-1].start in reachable and not (
+		_covers(program.data_in_code, falls)
+		and any(
+			named_address(program, instruction) == falls
+			for instruction in every_instruction(
+				block for block in graph.blocks if block.start in reachable
+			)
+		)
+	)
+
+
+def _called_blocks(machine: Machine, graph: FunctionGraph) -> Iterator[Address]:
+	"""The function's blocks that its own direct calls go to."""
+	called = frozenset(
+		normalized(Address(callee), machine)
+		for block in graph.blocks
+		if (callee := call_target(block.instructions[-1], machine)) is not None
+	)
+	return (
+		block.start
+		for block in graph.blocks
+		if any(block.start <= callee <= block.instructions[-1].address for callee in called)
+	)
+
+
 def _cut_noreturn_inline_exits(
 	program: Program, graphs: dict[Address, FunctionGraph]
 ) -> dict[Address, FunctionGraph]:
 	if not program.noreturn_inlines:
 		return graphs
 	return {
-		start: FunctionGraph(
-			graph.function,
-			tuple(
-				replace(block, condition=LeavesNoReturnInline())
+		start: replace(
+			graph,
+			blocks=tuple(
+				replace(block, condition=LeavesNoReturnInline(), falls=None)
 				if _leaves_noreturn_inline(program.noreturn_inlines, block)
 				else block
 				for block in graph.blocks
@@ -138,7 +350,7 @@ def _leaves_noreturn_inline(inlines: tuple[tuple[Span, ...], ...], block: Block)
 	following = Address(last.address + last.size)
 	return (
 		block.condition is None
-		and block.successors == (following,)
+		and (block.successors or (block.falls,)) == (following,)
 		and any(
 			_covers(spans, Address(last.address)) and following >= max(span.end for span in spans)
 			for spans in inlines
@@ -161,13 +373,13 @@ class _Exits(Struct):
 def _cut_calls_that_never_return(
 	program: Program, graphs: Mapping[Address, FunctionGraph]
 ) -> dict[Address, FunctionGraph]:
-	exits = {start: _exits(program, graph.blocks) for start, graph in graphs.items()}
+	exits = {start: _exits(program, graph) for start, graph in graphs.items()}
 	never_returning = _never_returning(graphs, exits, program.never_returns)
 	return {
-		start: FunctionGraph(
-			graph.function,
-			tuple(
-				replace(block, condition=CallsNoReturn())
+		start: replace(
+			graph,
+			blocks=tuple(
+				replace(block, condition=CallsNoReturn(), falls=None)
 				if exits[start].calls.get(block.start) in never_returning
 				else block
 				for block in graph.blocks
@@ -204,26 +416,76 @@ def _leaves_only_into(
 	)
 
 
-def _exits(program: Program, blocks: tuple[Block, ...]) -> _Exits:
+def _exits(program: Program, graph: FunctionGraph) -> _Exits:
 	machine = program.machine
-	starts = frozenset(block.start for block in blocks)
-	by_start = {block.start: block for block in blocks}
+	starts = frozenset(block.start for block in graph.blocks)
+	by_start = {block.start: block for block in graph.blocks}
 	inbound = predecessors(by_start)
+	traps = _traps(graph, machine)
 	return _Exits(
 		calls={
 			block.start: normalized(Address(callee), machine)
-			for block in blocks
+			for block in graph.blocks
 			if (callee := call_target(block.instructions[-1], machine)) is not None
 			and not _predicated(block.instructions[-1], machine)
 		},
 		exits={
-			block.start: _left_into(
-				program, _straight_line(machine, block, by_start, inbound, frozenset())
-			)
-			for block in blocks
-			if _leaves(block, machine, starts)
+			block.start: None
+			if block.falls is not None and call_target(block.instructions[-1], machine) is None
+			else _left_into(program, _straight_line(machine, block, by_start, inbound, frozenset()))
+			for block in graph.blocks
+			if block.start not in traps and _leaves(block, machine, starts)
 		},
-		dispatches=any(dispatches_indirectly(block.instructions[-1], machine) for block in blocks),
+		dispatches=any(
+			dispatches_indirectly(block.instructions[-1], machine) for block in graph.blocks
+		),
+	)
+
+
+def _traps(graph: FunctionGraph, machine: Machine) -> frozenset[Address]:
+	"""The blocks that end in a trap, when no return can hide among the function's instructions."""
+	match machine.family:
+		case InstructionFamily.X86:
+			return frozenset()
+		case InstructionFamily.ARM:
+			traps = frozenset(
+				block.start
+				for block in graph.blocks
+				if block.instructions[-1].id in ARM_FATAL_TRAPS
+				and not block.successors
+				and block.falls is None
+			)
+			return (
+				traps
+				if traps
+				and not _may_hide_a_return(
+					normalized(graph.function.address, machine),
+					tuple(flatmap(lambda block: block.instructions, graph.blocks)),
+					machine,
+				)
+				else frozenset()
+			)
+		case _ as unreachable:
+			assert_never(unreachable)
+
+
+def _may_hide_a_return(start: Address, instructions: tuple[CsInsn, ...], machine: Machine) -> bool:
+	"""Whether some instruction leaves without ending its block, or some bytes are no instruction."""
+	return (
+		instructions[0].address != start
+		or any(
+			is_data(instruction)
+			or (
+				not block_ends(instruction, machine)
+				and arm_const.ARM_REG_PC in instruction.regs_access()[1]
+			)
+			for instruction in instructions
+		)
+		or any(
+			instruction.address + instruction.size != following.address
+			and runs_on(instruction, machine)
+			for instruction, following in pairwise(instructions)
+		)
 	)
 
 
@@ -266,6 +528,7 @@ def _leaves(block: Block, machine: Machine, starts: frozenset[Address]) -> bool:
 	branch = branch_target(block.instructions[-1], machine)
 	return (
 		not block.successors
+		or block.falls is not None
 		or (branch is not None and branch.conditional and Address(branch.target) not in starts)
 		or (branch is None and conditional_exit(block.instructions[-1], machine, None))
 	)
@@ -287,6 +550,9 @@ def _left_into(program: Program, instructions: tuple[CsInsn, ...]) -> Address | 
 
 def _literal_jump(program: Program, instructions: tuple[CsInsn, ...]) -> Address | None:
 	match program.machine.family, indirect_operand(instructions[-1], program.machine):
+		case InstructionFamily.ARM, MemorySite():
+			target = _literal(program, instructions[-1])
+			return None if target is None else normalized(Address(target), program.machine)
 		case InstructionFamily.ARM, RegisterSite(operand=operand) if (
 			instructions[-1].id not in ARM_CALLS
 		):
@@ -304,17 +570,9 @@ def _literal_jump(program: Program, instructions: tuple[CsInsn, ...]) -> Address
 
 
 def _literal(program: Program, instruction: CsInsn) -> int | None:
-	operands = arm_operands(instruction)
+	address = named_address(program, instruction)
 	return (
-		read_memory(
-			program,
-			(pc_relative(program, instruction) + operands[1].mem.disp) & WORD_MASK,
-			program.pointer_size,
-		)
-		if instruction.id == arm_const.ARM_INS_LDR
-		and len(operands) == 2
-		and operands[1].type == arm_const.ARM_OP_MEM
-		and operands[1].mem.base == arm_const.ARM_REG_PC
-		and operands[1].mem.index == 0
+		read_memory(program, address, program.pointer_size)
+		if instruction.id == arm_const.ARM_INS_LDR and address is not None
 		else None
 	)

@@ -34,6 +34,7 @@ from dynamic_call_tree_resolution.vsa.analysis.rounds import (
 	ThreadSites,
 	analysis_roots,
 	final_result,
+	gap_entries,
 	global_fixpoint,
 	thread_sites,
 )
@@ -43,6 +44,7 @@ from dynamic_call_tree_resolution.vsa.analysis.seeds import (
 from dynamic_call_tree_resolution.vsa.cfg import (
 	FunctionGraph,
 	control_flow_graphs,
+	function_falls,
 )
 from dynamic_call_tree_resolution.vsa.entry_loads import entry_loads
 from dynamic_call_tree_resolution.vsa.escape import escapes
@@ -79,6 +81,8 @@ class Analysis(Struct):
 	"""Every call the final pass saw reach a known function, with the arguments it passes."""
 	unplaced: frozenset[Address]
 	"""Where each store the final pass can't place is."""
+	falls: Mapping[Address, Address]
+	"""Where control runs past the end of a function's code, by where the function starts."""
 
 
 def analyze(
@@ -123,9 +127,12 @@ def analyze(
 	}
 	creation = thread_creation(program, rtos, taken, references)
 	roots = dict.fromkeys(
-		analysis_roots(program, functions, taken)
-		- entry_seeds.keys()
-		- (frozenset({creation.trampoline}) if creation is not None else frozenset()),
+		gap_entries(functions)
+		| (
+			analysis_roots(program, functions, taken)
+			- entry_seeds.keys()
+			- (frozenset({creation.trampoline}) if creation is not None else frozenset())
+		),
 		top,
 	)
 	loads = entry_loads(program, functions)
@@ -176,6 +183,7 @@ def analyze(
 			address_taken=taken,
 			observations=tuple(flatmap(every_observation, results)),
 			unplaced=frozenset(flatmap(_unplaced, results)),
+			falls=function_falls(blocks_by_function),
 		)
 
 

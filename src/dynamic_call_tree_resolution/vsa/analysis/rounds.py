@@ -36,6 +36,7 @@ from dynamic_call_tree_resolution.vsa.cfg import (
 	FunctionGraph,
 	direct_transfer,
 	reachable_blocks,
+	returning_blocks,
 )
 from dynamic_call_tree_resolution.vsa.interpret import (
 	FunctionResult,
@@ -47,7 +48,7 @@ from dynamic_call_tree_resolution.vsa.memory import Context, accumulate_writes, 
 from dynamic_call_tree_resolution.vsa.state import State, Writes, top_seed, writes_without_unplaced
 
 if TYPE_CHECKING:
-	from collections.abc import Iterable, Mapping
+	from collections.abc import Iterable, Iterator, Mapping
 	from concurrent.futures import Executor
 
 	from dynamic_call_tree_resolution.model import (
@@ -158,10 +159,14 @@ def _round_analysis(
 ) -> FunctionResult:
 	return analyze_function(
 		context,
-		graph.function,
-		graph.blocks,
-		seeds[normalized(graph.function.address, program.machine)],
+		graph,
+		seeds.get(normalized(graph.function.address, program.machine)),
+		_seeded_entries(graph, seeds),
 	)
+
+
+def _seeded_entries(graph: FunctionGraph, seeds: Mapping[Address, State]) -> tuple[Address, ...]:
+	return tuple(entry for entry in graph.entries if entry in seeds)
 
 
 def final_result(
@@ -172,9 +177,9 @@ def final_result(
 ) -> FunctionResult:
 	return analyze_function(
 		context,
-		graph.function,
-		graph.blocks,
+		graph,
 		seeds.get(normalized(graph.function.address, program.machine), top_seed(program.machine)),
+		_seeded_entries(graph, seeds),
 	)
 
 
@@ -197,7 +202,7 @@ def thread_sites(
 	}
 	seeds = _thread_fixpoint(program, functions, context, executor, start, start, 1)
 	reached = _reached(functions, seeds, program.machine)
-	results = executor.map(partial(final_result, program, context, seeds), reached)
+	results = executor.map(partial(_round_analysis, program, context, seeds), reached)
 	return ThreadSites(
 		reached=frozenset(graph.function.address for graph in reached),
 		sites=tuple(flatmap(lambda result: result.sites, results)),
@@ -269,6 +274,7 @@ def analysis_roots(
 	seeded = (
 		(starts - transferred)
 		| gap_targets
+		| gap_entries(functions)
 		| frozenset(normalized(address, machine) for address in taken)
 	) & starts
 	callees = {
@@ -285,6 +291,20 @@ def analysis_roots(
 		for graph in functions
 	}
 	return seeded | (starts - _call_closure(seeded, callees))
+
+
+def gap_entries(functions: tuple[FunctionGraph, ...]) -> frozenset[Address]:
+	"""Where control enters another function from code the interpreter never reaches."""
+	return frozenset(flatmap(_enters, flatmap(_gap_blocks, functions)))
+
+
+def _gap_blocks(graph: FunctionGraph) -> Iterator[Block]:
+	reached = returning_blocks(graph.blocks)
+	return (block for block in graph.blocks if block.start not in reached)
+
+
+def _enters(block: Block) -> Iterator[Address]:
+	return (address for address in (block.enters, block.falls_into) if address is not None)
 
 
 def _callees(
@@ -317,5 +337,7 @@ def _reached(
 	machine: Machine,
 ) -> tuple[FunctionGraph, ...]:
 	return tuple(
-		graph for graph in functions if normalized(graph.function.address, machine) in seeds
+		graph
+		for graph in functions
+		if normalized(graph.function.address, machine) in seeds or _seeded_entries(graph, seeds)
 	)

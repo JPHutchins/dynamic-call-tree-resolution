@@ -16,6 +16,9 @@ from dynamic_call_tree_resolution.points_to import (
 	memory_at,
 )
 from dynamic_call_tree_resolution.vsa.abi import (
+	ARM_ADDITION_SIGNS,
+	ARM_LITERAL_LOADS,
+	is_data,
 	program_counter,
 )
 
@@ -32,6 +35,35 @@ WORD_MASK: Final = 0xFFFF_FFFF
 
 def pc_relative(program: Program, instruction: CsInsn) -> int:
 	return program_counter(instruction, instruction_set_at(program, Address(instruction.address)))
+
+
+def named_address(program: Program, instruction: CsInsn) -> Address | None:
+	"""The address a PC-relative Arm instruction loads from, or computes."""
+	if is_data(instruction):
+		return None
+	match instruction.id, arm_operands(instruction):
+		case load, [*_, source] if (
+			load in ARM_LITERAL_LOADS
+			and source.type == arm_const.ARM_OP_MEM
+			and source.mem.base == arm_const.ARM_REG_PC
+			and source.mem.index == 0
+		):
+			return _past_pc(program, instruction, source.mem.disp)
+		case arm_const.ARM_INS_ADR, [_, offset]:
+			return _past_pc(program, instruction, offset.imm)
+		case addition, [_, base, offset] if (
+			addition in ARM_ADDITION_SIGNS
+			and base.type == arm_const.ARM_OP_REG
+			and base.reg == arm_const.ARM_REG_PC
+			and offset.type == arm_const.ARM_OP_IMM
+		):
+			return _past_pc(program, instruction, ARM_ADDITION_SIGNS[addition] * offset.imm)
+		case _:
+			return None
+
+
+def _past_pc(program: Program, instruction: CsInsn, offset: int) -> Address:
+	return Address((pc_relative(program, instruction) + offset) & WORD_MASK)
 
 
 def operand_sum(

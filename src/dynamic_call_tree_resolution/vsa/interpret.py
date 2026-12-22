@@ -53,6 +53,7 @@ from dynamic_call_tree_resolution.vsa.lattice import (
 	Known,
 	Top,
 	ValueSet,
+	join,
 	lookup,
 	shift_addresses,
 	shift_offsets,
@@ -65,6 +66,7 @@ from dynamic_call_tree_resolution.vsa.memory import (
 )
 from dynamic_call_tree_resolution.vsa.memory.reads import image_value
 from dynamic_call_tree_resolution.vsa.state import (
+	ESCAPED_ANYWHERE,
 	NO_WRITES,
 	State,
 	Writes,
@@ -74,6 +76,7 @@ from dynamic_call_tree_resolution.vsa.state import (
 	join_states,
 	stack_read,
 	top_registers,
+	top_seed,
 	without_unplaced,
 )
 from dynamic_call_tree_resolution.vsa.x86 import apply_x86
@@ -83,8 +86,8 @@ if TYPE_CHECKING:
 
 	from capstone import CsInsn, CsOperand
 
-	from dynamic_call_tree_resolution.model import Function
 	from dynamic_call_tree_resolution.vsa.branch_edges import SuccessorState
+	from dynamic_call_tree_resolution.vsa.cfg import FunctionGraph
 	from dynamic_call_tree_resolution.vsa.entry_loads import EntryLoad
 
 
@@ -194,7 +197,12 @@ class BlockStates(Struct):
 
 
 def block_states(context: Context, blocks: tuple[Block, ...], seed: State) -> BlockStates:
-	entry = blocks[0].start
+	return _states_from(context, blocks, blocks[0].start, seed)
+
+
+def _states_from(
+	context: Context, blocks: tuple[Block, ...], entry: Address, seed: State
+) -> BlockStates:
 	in_states: dict[Address, State] = {entry: seed}
 	worklist = [entry]
 	by_start = {block.start: block for block in blocks}
@@ -236,11 +244,72 @@ class _BlockSite(Struct):
 
 
 def analyze_function(
-	context: Context, function: Function, blocks: tuple[Block, ...], seed: State
+	context: Context, graph: FunctionGraph, seed: State | None, entered: tuple[Address, ...]
 ) -> FunctionResult:
-	found = block_states(context, blocks, seed)
+	"""One function, from its start if control reaches it there, and from each entered block."""
+	return reduce(
+		_joined_results,
+		(
+			_analyzed_from(context, graph, found, entered)
+			for found in chain(
+				(block_states(context, graph.blocks, _start_seed(graph, seed)),)
+				if seed is not None
+				else (),
+				(
+					_states_from(
+						context, graph.blocks, entry, _middle_seed(context.program.machine)
+					)
+					for entry in entered
+				),
+			)
+		),
+	)
+
+
+def _start_seed(graph: FunctionGraph, seed: State) -> State:
+	return replace(seed, escaped=ESCAPED_ANYWHERE) if graph.fallen_into else seed
+
+
+def _middle_seed(machine: Machine) -> State:
+	return replace(top_seed(machine), escaped=ESCAPED_ANYWHERE)
+
+
+def _joined_results(result: FunctionResult, other: FunctionResult) -> FunctionResult:
+	return FunctionResult(
+		sites=tuple(map(_joined_sites, result.sites, other.sites, strict=True)),
+		writes=accumulate_writes(result.writes, (other.writes,)),
+		observations=(*result.observations, *other.observations),
+		indirect_observations=(*result.indirect_observations, *other.indirect_observations),
+	)
+
+
+def _joined_sites(site: CallSite, other: CallSite) -> CallSite:
+	"""One site, as control that enters the function in two places finds it."""
+	match site.target, other.target:
+		case Unreached() | Dead(), _:
+			return other
+		case _, Unreached() | Dead():
+			return site
+		case (Top() | Known()) as target, (Top() | Known()) as other_target:
+			return replace(
+				site,
+				slot=site.slot if site.slot == other.slot else None,
+				target=join(target, other_target),
+				loaded_from=site.loaded_from if site.loaded_from == other.loaded_from else None,
+				external=site.external if site.external == other.external else None,
+			)
+		case _ as unreachable:
+			assert_never(unreachable)
+
+
+def _analyzed_from(
+	context: Context, graph: FunctionGraph, found: BlockStates, entered: tuple[Address, ...]
+) -> FunctionResult:
+	function, blocks = graph.function, graph.blocks
 	reachable = (
-		reachable_blocks(blocks) if len(found.in_states) < len(blocks) else frozenset[Address]()
+		reachable_blocks(blocks, entries=entered)
+		if len(found.in_states) < len(blocks)
+		else frozenset[Address]()
 	)
 	sites = tuple(
 		_BlockSite(block, site)
@@ -256,20 +325,67 @@ def analyze_function(
 		sites=tuple(located.site for located in sites),
 		writes=found.writes,
 		observations=tuple(
-			observation
-			for block in blocks
-			if (state := found.in_states.get(block.start)) is not None
-			and (
-				observation := _call_observation(
-					context, normalized(function.address, context.program.machine), block, state
-				)
+			flatmap(
+				partial(
+					_block_observations,
+					context,
+					normalized(function.address, context.program.machine),
+					found.in_states,
+				),
+				blocks,
 			)
-			is not None
 		),
 		indirect_observations=tuple(
 			flatmap(partial(_located_observations, context, found.in_states), sites)
 		),
 	)
+
+
+def _block_observations(
+	context: Context, function_start: Address, in_states: Mapping[Address, State], block: Block
+) -> Iterator[CallObservation]:
+	state = in_states.get(block.start)
+	if state is None:
+		return
+	observation = _call_observation(context, function_start, block, state)
+	if observation is not None:
+		yield observation
+	if block.falls_into is not None:
+		yield _fall_observation(
+			context,
+			block,
+			block.falls_into,
+			reduce(partial(transfer, context), block.instructions, state),
+		)
+	if block.enters is not None:
+		yield CallObservation(
+			callee=block.enters, site=Address(block.instructions[-1].address), arguments={}
+		)
+
+
+def _fall_observation(
+	context: Context, block: Block, callee: Address, state: State
+) -> CallObservation:
+	site = Address(block.instructions[-1].address)
+	return (
+		CallObservation(
+			callee=callee,
+			site=site,
+			arguments=_arm_register_arguments(state),
+			entry_words=_entry_words(
+				context, state, context.entry_loads.get(callee, ()), frame_kept=False
+			),
+		)
+		if callee == block.falls
+		else CallObservation(callee=callee, site=site, arguments={})
+	)
+
+
+def _arm_register_arguments(state: State) -> Mapping[int, ValueSet]:
+	return {
+		position: lookup(state.registers, register)
+		for position, register in enumerate(ARM_ARGUMENT_REGISTERS)
+	}
 
 
 def _call_observation(
@@ -363,10 +479,7 @@ def _call_arguments(
 			}
 		case Machine.EM_ARM:
 			return {
-				**{
-					position: lookup(state.registers, register)
-					for position, register in enumerate(ARM_ARGUMENT_REGISTERS)
-				},
+				**_arm_register_arguments(state),
 				**{
 					len(ARM_ARGUMENT_REGISTERS) + slot: stack_read(
 						state.stack,

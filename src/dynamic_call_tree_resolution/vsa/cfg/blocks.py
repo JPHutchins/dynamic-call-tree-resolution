@@ -9,6 +9,7 @@ from functools import partial
 from itertools import groupby
 from typing import TYPE_CHECKING, assert_never
 
+from capstone import arm_const
 from salix import Struct, replace
 
 from dynamic_call_tree_resolution.composition import flatmap, merged
@@ -19,6 +20,7 @@ from dynamic_call_tree_resolution.points_to import (
 )
 from dynamic_call_tree_resolution.span import Span
 from dynamic_call_tree_resolution.vsa.abi import (
+	ARM_FATAL_TRAPS,
 	X86_CALLS,
 	arm_predicated,
 	is_data,
@@ -38,6 +40,7 @@ from dynamic_call_tree_resolution.vsa.cfg.transfers import (
 	indirect_operand,
 	is_control_transfer,
 	is_returning_trap,
+	runs_on,
 )
 from dynamic_call_tree_resolution.vsa.conditions import Conditional, arm_branch_test
 
@@ -56,6 +59,12 @@ class Block(Struct):
 	instructions: tuple[CsInsn, ...]
 	successors: tuple[Address, ...]
 	condition: Conditional | CallsNoReturn | LeavesNoReturnInline | None
+	falls: Address | None = None
+	"""Where control runs past the end of the function's code."""
+	falls_into: Address | None = None
+	"""The function's block there, or else the first function to start after it in the section."""
+	enters: Address | None = None
+	"""Where the block's direct call or branch enters a function past its start."""
 
 
 class CallsNoReturn(Struct):
@@ -71,6 +80,10 @@ class FunctionGraph(Struct):
 
 	function: Function
 	blocks: tuple[Block, ...]
+	entries: tuple[Address, ...] = ()
+	"""The blocks past the start that control enters from another function."""
+	fallen_into: bool = False
+	"""Whether control can run into the start from the code before it, whose frame it then shares."""
 
 
 def every_instruction(blocks: Iterable[Block]) -> Iterator[CsInsn]:
@@ -104,11 +117,13 @@ def _entered(inbound: _Inbound) -> Address:
 
 
 def reachable_blocks(
-	blocks: tuple[Block, ...], cut: frozenset[Address] = frozenset()
+	blocks: tuple[Block, ...],
+	cut: frozenset[Address] = frozenset(),
+	entries: tuple[Address, ...] = (),
 ) -> frozenset[Address]:
 	by_start = {block.start: block for block in blocks}
-	seen = {blocks[0].start}
-	stack = [blocks[0].start]
+	seen = {blocks[0].start, *entries}
+	stack = [blocks[0].start, *entries]
 	while stack:
 		start = stack.pop()
 		for successor in () if start in cut else by_start[start].successors:
@@ -118,8 +133,27 @@ def reachable_blocks(
 	return frozenset(seen)
 
 
+def returning_blocks(
+	blocks: tuple[Block, ...], entries: tuple[Address, ...] = ()
+) -> frozenset[Address]:
+	"""The blocks control reaches when no call that never returns goes on."""
+	return reachable_blocks(
+		blocks,
+		frozenset(
+			block.start
+			for block in blocks
+			if isinstance(block.condition, CallsNoReturn | LeavesNoReturnInline)
+		),
+		entries,
+	)
+
+
 def function_graph(
-	program: Program, decoders: Mapping[InstructionSet, Cs], start: Address, function: Function
+	program: Program,
+	decoders: Mapping[InstructionSet, Cs],
+	start: Address,
+	function: Function,
+	entries: tuple[Address, ...] = (),
 ) -> FunctionGraph | None:
 	runs = instruction_runs(program, start, function.size)
 	if not any(run.code for run in runs):
@@ -140,7 +174,9 @@ def function_graph(
 			tuple(flatmap(lambda decode: decode.instructions, decoded)),
 			program.machine,
 			merged(decode.dispatches for decode in decoded),
+			entries,
 		),
+		entries,
 	)
 
 
@@ -175,13 +211,14 @@ def _build_blocks(
 	instructions: tuple[CsInsn, ...],
 	machine: Machine,
 	dispatches: Mapping[int, JumpTable | None],
+	entries: tuple[Address, ...],
 ) -> tuple[Block, ...]:
 	by_address = {instruction.address: index for index, instruction in enumerate(instructions)}
 	branched_to = frozenset(
 		branch.target
 		for instruction in instructions
 		if (branch := branch_target(instruction, machine)) is not None
-	)
+	).union(entries)
 	entered = branched_to.union(
 		*(table.targets for table in dispatches.values() if table is not None)
 	)
@@ -220,6 +257,7 @@ def _build_blocks(
 			next_address = (
 				instructions[index + 1].address if index + 1 < len(instructions) else None
 			)
+			skippable = _is_skippable_trap(instructions, index, machine)
 			blocks.append(
 				Block(
 					start=Address(current[0].address),
@@ -228,10 +266,17 @@ def _build_blocks(
 					if instruction.address in cases
 					else ()
 					if instruction.address in dispatches
+					else (Address(next_address),)
+					if skippable and next_address is not None
 					else _block_end_successors(instruction, machine, by_address, next_address),
 					condition=None
 					if instruction.address in cases or instruction.address in dispatches
 					else _condition(tuple(current), machine, by_address, next_address),
+					falls=None
+					if next_address is not None
+					else Address(instruction.address + instruction.size)
+					if skippable
+					else _falls(instruction, machine),
 				)
 			)
 			current = []
@@ -242,6 +287,7 @@ def _build_blocks(
 				instructions=tuple(current),
 				successors=(),
 				condition=None,
+				falls=_falls(current[-1], machine),
 			)
 		)
 	every_start = tuple(block.start for block in blocks)
@@ -251,6 +297,28 @@ def _build_blocks(
 		and block.instructions[-1].address not in cases
 		else block
 		for block in blocks
+	)
+
+
+def _is_skippable_trap(instructions: tuple[CsInsn, ...], index: int, machine: Machine) -> bool:
+	"""Whether an IT block predicates the trap; capstone gives it no condition of its own."""
+	match machine.family:
+		case InstructionFamily.X86:
+			return False
+		case InstructionFamily.ARM:
+			return instructions[index].id in ARM_FATAL_TRAPS and any(
+				instruction.id == arm_const.ARM_INS_IT and len(instruction.mnemonic) > distance
+				for distance, instruction in enumerate(
+					reversed(instructions[max(index - 4, 0) : index]), start=1
+				)
+			)
+		case _ as unreachable:
+			assert_never(unreachable)
+
+
+def _falls(instruction: CsInsn, machine: Machine) -> Address | None:
+	return (
+		Address(instruction.address + instruction.size) if runs_on(instruction, machine) else None
 	)
 
 

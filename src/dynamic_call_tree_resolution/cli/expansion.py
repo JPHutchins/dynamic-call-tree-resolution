@@ -78,7 +78,7 @@ from dynamic_call_tree_resolution.vsa.vectors import (
 )
 
 if TYPE_CHECKING:
-	from collections.abc import Callable
+	from collections.abc import Callable, Mapping
 	from pathlib import Path
 
 	from dynamic_call_tree_resolution.call_sites import ProgramResolution
@@ -185,7 +185,7 @@ def expand_from_elf(
 		fallback=resolution.fallback,
 	)
 	unresolved = unresolved_slots(image.program, resolution.assignments)
-	measure = code_measure(image.program)
+	measure = code_measure(image.program, resolution.falls)
 	register = register_callers(image, measure, resolution.sites, artifacts.frames)
 	unrecorded = unrecorded_sites(image, resolution.sites, (*in_image_edges, *register.edges))
 	graph_edges = (*artifacts.edges, *register.edges, *unrecorded)
@@ -234,7 +234,12 @@ def expand_from_elf(
 				image,
 				model,
 				resolution,
-				(*in_image_edges, *unrecorded, *binary),
+				(
+					*in_image_edges,
+					*unrecorded,
+					*binary,
+					*_fall_edges(image, resolution.falls, (*register.edges, *code.edges)),
+				),
 				Targets(
 					candidates=candidates,
 					narrowed_by_caller=narrowed_by_caller,
@@ -501,6 +506,17 @@ def _binary_edges(
 			key=call_pair,
 		)
 	)
+
+
+def _fall_edges(
+	image: Image, falls: Mapping[Address, Address], edges: tuple[CallEdge, ...]
+) -> tuple[CallEdge, ...]:
+	pairs = frozenset(
+		CallPair(caller=image.names[start], callee=image.names[into])
+		for start, into in falls.items()
+		if start in image.names and into in image.names
+	)
+	return tuple(edge for edge in edges if call_pair(edge) in pairs)
 
 
 def _handler_names(image: Image, stack: HandlerStack | None) -> HandlerNames | None:

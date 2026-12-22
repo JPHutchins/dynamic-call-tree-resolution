@@ -87,11 +87,18 @@ ARM_TRANSFERS: Final = frozenset(
 		arm_const.ARM_INS_BL,
 		arm_const.ARM_INS_BLX,
 		arm_const.ARM_INS_BX,
+		arm_const.ARM_INS_BXNS,
 		arm_const.ARM_INS_B,
 		arm_const.ARM_INS_POP,
 		arm_const.ARM_INS_SVC,
 		arm_const.ARM_INS_BKPT,
 		arm_const.ARM_INS_UDF,
+		arm_const.ARM_INS_TRAP,
+		arm_const.ARM_INS_ERET,
+		arm_const.ARM_INS_RFEDA,
+		arm_const.ARM_INS_RFEDB,
+		arm_const.ARM_INS_RFEIA,
+		arm_const.ARM_INS_RFEIB,
 		arm_const.ARM_INS_TBB,
 		arm_const.ARM_INS_TBH,
 	}
@@ -99,6 +106,7 @@ ARM_TRANSFERS: Final = frozenset(
 X86_CALLS: Final = ("call",)
 X86_RETURNING_TRAPS: Final = ("syscall", "int", "int3", "hlt")
 ARM_RETURNING_TRAPS: Final = frozenset({arm_const.ARM_INS_SVC, arm_const.ARM_INS_BKPT})
+ARM_FATAL_TRAPS: Final = frozenset({arm_const.ARM_INS_UDF, arm_const.ARM_INS_TRAP})
 ARM_CALLS: Final = frozenset({arm_const.ARM_INS_BL, arm_const.ARM_INS_BLX})
 
 
@@ -435,6 +443,15 @@ ARM_LOAD_WIDTHS: Final[Mapping[int, int]] = {
 	arm_const.ARM_INS_LDRH: 2,
 	arm_const.ARM_INS_LDRB: 1,
 }
+ARM_LITERAL_LOADS: Final = frozenset(
+	{
+		*ARM_LOAD_WIDTHS,
+		arm_const.ARM_INS_LDRSB,
+		arm_const.ARM_INS_LDRSH,
+		arm_const.ARM_INS_LDRD,
+		arm_const.ARM_INS_VLDR,
+	}
+)
 ARM_TRACKED_LOAD_WIDTHS: Final[Mapping[int, int]] = {
 	arm_const.ARM_INS_LDR: 4,
 	arm_const.ARM_INS_LDRH: 2,

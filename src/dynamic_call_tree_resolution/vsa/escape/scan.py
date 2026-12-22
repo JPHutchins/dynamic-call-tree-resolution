@@ -34,6 +34,7 @@ from dynamic_call_tree_resolution.vsa.escape.values import (
 	Registers,
 	join,
 	size,
+	union,
 )
 
 if TYPE_CHECKING:
@@ -101,10 +102,12 @@ def _arm_escapes(
 
 
 def _scan_graph(image: Image, graph: FunctionGraph) -> _Scan:
-	return _scan(image, graph.function, graph.blocks)
+	return _scan(image, graph.function, graph.blocks, graph.entries)
 
 
-def _scan(image: Image, function: Function, blocks: tuple[Block, ...]) -> _Scan:
+def _scan(
+	image: Image, function: Function, blocks: tuple[Block, ...], entries: tuple[Address, ...]
+) -> _Scan:
 	by_start = {block.start: block for block in blocks}
 	scope = Scope(
 		blocks=frozenset(by_start),
@@ -112,21 +115,28 @@ def _scan(image: Image, function: Function, blocks: tuple[Block, ...]) -> _Scan:
 		if function.signature is not None and function.signature.return_type == "void"
 		else RETURNED,
 	)
-	carriers = _carriers(blocks, by_start)
-	in_states: dict[Address, Registers] = {}
+	roots = (blocks[0].start, *entries)
+	carriers = _carriers(blocks, by_start, roots)
+	in_states: dict[Address, Registers] = dict.fromkeys(roots, UNKNOWN)
 	effects: list[Effects] = []
-	for seed in by_start:
-		if seed in in_states:
+	for seed in chain(roots, (start for start in by_start if start not in roots)):
+		if seed in in_states and seed not in roots:
 			continue
-		in_states[seed] = UNKNOWN
+		in_states.setdefault(seed, UNKNOWN)
 		worklist = [seed]
 		while worklist:
 			block = by_start[worklist.pop()]
 			registers = in_states[block.start]
+			before_last = registers
 			for instruction in block.instructions:
+				before_last = registers
 				stepped = step(image, scope, instruction, registers, block.successors)
 				registers = stepped.registers
 				effects.append(stepped.effects)
+			if block.falls is not None or block.enters is not None:
+				effects.append(
+					Effects(escaped=union(*before_last.held.values(), *registers.held.values()))
+				)
 			for successor in block.successors:
 				joined = join(
 					in_states.get(successor),
@@ -149,7 +159,7 @@ class _Edge(Struct):
 
 
 def _carriers(
-	blocks: tuple[Block, ...], by_start: Mapping[Address, Block]
+	blocks: tuple[Block, ...], by_start: Mapping[Address, Block], roots: tuple[Address, ...]
 ) -> Mapping[_Edge, Callable[[int], bool]]:
 	"""For each edge back into a loop, which materializations the loop carries.
 
@@ -158,11 +168,11 @@ def _carriers(
 	"""
 	sites = merged(map(_block_sites, blocks))
 	inbound = predecessors(by_start)
-	reachable = _reached(by_start, blocks[0].start, None)
+	reachable = _reached(by_start, roots, None)
 	return {
 		edge: partial(_outside, sites, _loop_body(inbound, edge.source, edge.destination))
 		if edge.source in reachable
-		and edge.source not in _reached(by_start, blocks[0].start, edge.destination)
+		and edge.source not in _reached(by_start, roots, edge.destination)
 		else _carries_nothing
 		for edge in _back_edges(by_start)
 	}
@@ -181,11 +191,11 @@ def _carries_nothing(_: int) -> bool:
 
 
 def _reached(
-	by_start: Mapping[Address, Block], root: Address, avoided: Address | None
+	by_start: Mapping[Address, Block], roots: tuple[Address, ...], avoided: Address | None
 ) -> frozenset[Address]:
-	"""The blocks control reaches from the root without passing through the avoided one."""
+	"""The blocks control reaches from the roots without passing through the avoided one."""
 	seen: set[Address] = set()
-	stack = [root]
+	stack = [*roots]
 	while stack:
 		start = stack.pop()
 		if start not in seen and start != avoided:

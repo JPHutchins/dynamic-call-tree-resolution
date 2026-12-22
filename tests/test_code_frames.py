@@ -10,9 +10,11 @@ from typing import TYPE_CHECKING
 import msgspec
 import pytest
 
-from dynamic_call_tree_resolution import Address, StackEntryReport, UnboundedStack, load
+from dynamic_call_tree_resolution import Address, Machine, StackEntryReport, UnboundedStack, load
 from dynamic_call_tree_resolution.cli import stack
+from dynamic_call_tree_resolution.vsa.cfg import control_flow_graphs, function_falls
 from dynamic_call_tree_resolution.vsa.frames import code_depths, code_measure
+from tests.programs import build_program
 from tests.toolchains import FIXTURES, build_cortex_m3
 
 if TYPE_CHECKING:
@@ -22,7 +24,7 @@ if TYPE_CHECKING:
 def _depths(elf: Path, names: tuple[str, ...]) -> dict[str, int | None]:
 	program = load(elf)
 	depths = code_depths(
-		code_measure(program),
+		code_measure(program, function_falls(control_flow_graphs(program))),
 		frozenset(start for name in names for start in program.symbol_addresses[name]),
 	)
 	return {name: depths.get(start) for name in names for start in program.symbol_addresses[name]}
@@ -53,13 +55,87 @@ def test_a_functions_depth_is_what_its_code_moves_the_stack_by_and_its_callees_a
 	}
 
 
+def test_control_that_runs_past_a_functions_end_adds_the_function_it_runs_into(
+	tmp_path: Path,
+) -> None:
+	assert _depths(
+		build_cortex_m3((FIXTURES / "code_falls.c",), tmp_path / "image.elf", "-g", "-O2"),
+		(
+			"falls_into_push",
+			"falls_after_call",
+			"falls_when_not_taken",
+			"pushes_then_falls",
+			"falls_into_padding",
+			"ends_in_noreturn",
+			"ends_in_trap",
+			"ends_in_a_call_that_traps",
+			"branches_into_middle",
+			"falls_only_from_its_middle",
+			"ends_at_its_literal",
+			"ends_at_an_unloaded_word",
+			"ends_hand_encoded",
+		),
+	) == {
+		"falls_into_push": 20,
+		"falls_after_call": 8 + 20,
+		"falls_when_not_taken": 20,
+		"pushes_then_falls": 16 + 20,
+		"falls_into_padding": None,
+		"ends_in_noreturn": 8,
+		"ends_in_trap": 0,
+		"ends_in_a_call_that_traps": 8,
+		"branches_into_middle": None,
+		"falls_only_from_its_middle": 0,
+		"ends_at_its_literal": 8 + 20,
+		"ends_at_an_unloaded_word": None,
+		"ends_hand_encoded": None,
+	}
+
+
+@pytest.mark.parametrize(
+	("names", "depth"),
+	[
+		pytest.param("dff80490", 0, id="ldr.w r9, [pc, #4]"),
+		pytest.param("9ff80400", 0, id="ldrb.w r0, [pc, #4]"),
+		pytest.param("bff80400", 0, id="ldrh.w r0, [pc, #4]"),
+		pytest.param("bff90400", 0, id="ldrsh.w r0, [pc, #4]"),
+		pytest.param("dfe90101", 0, id="ldrd r0, r1, [pc, #4]"),
+		pytest.param("9fed017a", 0, id="vldr s14, [pc, #4]"),
+		pytest.param("0ff20400", 0, id="adr.w r0, #4"),
+		pytest.param("01a000bf", 0, id="adr r0, #4"),
+		pytest.param("dff80890", None, id="the word after it"),
+		pytest.param("d1f80490", None, id="ldr.w r9, [r1, #4]"),
+		pytest.param("00bf00bf", None, id="nothing"),
+		pytest.param("ffffffff", None, id="nothing, in bytes that decode to nothing"),
+	],
+)
+def test_only_an_address_the_function_names_ends_the_path_that_runs_into_it(
+	names: str, depth: int | None
+) -> None:
+	"""``f: names 1f; bl returns; 1: .word 0, 0; returns: bx lr``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x10), ("returns", 0x1010, 2)),
+		sections={0x1000: bytes.fromhex(f"{names} 00f004f8 0000000000000000 7047")},
+		pointer_size=4,
+		data_in_code=((0x1008, 0x1010),),
+	)
+	assert (
+		code_depths(
+			code_measure(program, function_falls(control_flow_graphs(program))),
+			frozenset({Address(0x1000)}),
+		).get(Address(0x1000))
+		== depth
+	)
+
+
 def test_an_address_that_starts_no_function_has_no_depth(tmp_path: Path) -> None:
 	program = load(
 		build_cortex_m3((FIXTURES / "code_frames.c",), tmp_path / "image.elf", "-g", "-O2")
 	)
 	assert (
 		code_depths(
-			code_measure(program),
+			code_measure(program, function_falls(control_flow_graphs(program))),
 			frozenset(Address(start + 2) for start in program.symbol_addresses["leaf_push"]),
 		)
 		== {}
@@ -158,6 +234,31 @@ def test_a_function_that_calls_through_a_register_counts_its_own_frame_and_its_s
 		"main +8 = 32 bytes via binary (measured)",
 		"dispatch +32 = 64 bytes via binary (measured)",
 		"handler +0 = 64 bytes via indirect: fallback (measured)",
+	]
+
+
+def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	stack(
+		tmp_path,
+		build_cortex_m3(
+			(FIXTURES / "thread_falls.c",),
+			tmp_path / "image.elf",
+			"-g",
+			"-O2",
+			"-fstack-usage",
+			"-fcallgraph-info=su,da",
+		),
+		path="tid",
+	)
+	assert capsys.readouterr().out.splitlines()[1:] == [
+		"tid: 296 bytes (measured: 2, exception frame: 36 bytes)",
+		"tid +4 = 4 bytes",
+		"worker +0 = 4 bytes via thread record",
+		"falls +0 = 4 bytes via static (measured)",
+		"calls +256 = 260 bytes via binary (measured)",
+		"(exception frame) +36 = 296 bytes",
 	]
 
 

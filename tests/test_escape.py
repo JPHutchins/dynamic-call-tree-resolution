@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from salix import replace
 
 from dynamic_call_tree_resolution import (
 	Address,
@@ -103,6 +104,23 @@ def _program(
 		symbol_addresses={name: frozenset({Address(address)}) for name, address, _ in _ROUTINES},
 		nobits=(span(0x2000_0010, 0x2000_0020),),
 		parameterless=frozenset(map(Address, parameterless)),
+	)
+
+
+def _with_other(program: Program, code: str) -> Program:
+	"""The program, with a four-byte function at 0x1040."""
+	return replace(
+		program,
+		functions={
+			**program.functions,
+			Address(0x1040): Function(
+				name="other", address=Address(0x1040), size=4, signature=None
+			),
+		},
+		sections={
+			**program.sections,
+			Address(0x1040): Section(data=bytes.fromhex(code), writable=False, executable=True),
+		},
 	)
 
 
@@ -394,6 +412,46 @@ def test_a_loop_entered_at_two_blocks_lets_what_it_moves_escape() -> None:
 		"third",
 		"zeroed",
 	]
+
+
+@pytest.mark.parametrize(
+	("other", "unescaped"),
+	[
+		pytest.param("00bf00bf", _EVERY_OBJECT, id="only at its head"),
+		pytest.param("fff7e7ff", ["first", "third", "zeroed"], id="also by a call into its body"),
+	],
+)
+def test_a_loop_another_function_enters_past_its_head_lets_what_it_moves_escape(
+	other: str, unescaped: list[str]
+) -> None:
+	"""``a: nop; beq done; b: adds r3, #4; b a``, and ``bl b`` in the other function."""
+	program = _program("08b5054b002900bf00bf00bf00bf002a01d00433f8e708bd00000020")
+	assert _unescaped(_with_other(program, other)) == unescaped
+
+
+@pytest.mark.parametrize(
+	"held",
+	[
+		pytest.param("dff808c0", id="r12"),
+		pytest.param("024b00bf", id="r3"),
+		pytest.param("024c00bf", id="r4"),
+	],
+)
+def test_whatever_a_register_holds_escapes_into_a_middle(held: str) -> None:
+	"""``ldr held, =first; b.w other + 2``."""
+	assert (
+		_unescaped(_with_other(_program(f"{held}00f01db800bf00bf00000020"), "00bf00bf"))
+		== _ALL_BUT_FIRST
+	)
+
+
+@pytest.mark.parametrize("other", ["00bf00bf", "e2e700bf"], ids=["alone", "entered past it"])
+def test_a_start_is_scanned_with_nothing_known_though_a_middle_branches_to_it(other: str) -> None:
+	"""``ldr r3, =first; add r3, r1; str r0, [r3]; bx lr; e: movs r1, #4; b caller``, and ``b e``."""
+	program = _program("024b0b44186070470421f9e700000020")
+	assert _escapes(_with_other(program, other)).store_targets == {
+		Address(0x1004): frozenset({span(0x2000_0000, 0x2000_0004)})
+	}
 
 
 def test_a_loop_lets_escape_what_it_materializes_afresh_each_time() -> None:

@@ -42,6 +42,7 @@ from dynamic_call_tree_resolution.model import (
 	Dispatch,
 	InstructionSet,
 	RtosModel,
+	ThreadRoot,
 	Unreached,
 )
 from dynamic_call_tree_resolution.points_to import instruction_runs, instruction_set_at
@@ -243,6 +244,20 @@ def test_a_site_only_branches_the_values_decide_against_lead_to_calls_nothing(
 			False,
 			id="a table branch",
 		),
+		pytest.param(
+			"00f002f898477047 dff800f0 11100000 7047 7047",
+			0x1010,
+			(0x1010,),
+			True,
+			id="a veneer that loads the program counter",
+		),
+		pytest.param(
+			"00f002f898477047 0028 fed0 7047 7047",
+			0x100C,
+			(),
+			False,
+			id="a loop that leaves past the end of the function",
+		),
 	],
 )
 def test_the_fall_through_of_a_call_that_never_returns_is_dead(
@@ -265,6 +280,333 @@ def test_the_fall_through_of_a_call_that_never_returns_is_dead(
 		for site in extract_call_sites(program)
 		if site.caller_address == 0x1000
 	] == [(0x1004, dead)]
+
+
+@pytest.mark.parametrize(
+	("callee", "data_in_code", "falls"),
+	[
+		pytest.param("7047", (), True, id="the call returns"),
+		pytest.param("fee7", (), False, id="the call never returns"),
+		pytest.param("fede", (), False, id="the call only traps"),
+		pytest.param("ffde", (), False, id="the call only runs an undefined instruction"),
+		pytest.param("18bf fede 7047", (), True, id="the call traps under a predicate"),
+		pytest.param("18bf ffde 7047", (), True, id="the call is undefined under a predicate"),
+		pytest.param("1cbf 0120 fede 7047", (), True, id="the call traps second in an it block"),
+		pytest.param("18bf 0120 fede 7047", (), False, id="the call traps after an it block"),
+		pytest.param("91e81080 ffde", (), True, id="the call loads pc ahead of a trap"),
+		pytest.param("08b1 91e81080 ffde", (), True, id="the call loads pc or traps"),
+		pytest.param(
+			"00bf 7047 ffde", ((0x1012, 0x1014),), True, id="the call has marked bytes, then a trap"
+		),
+		pytest.param(
+			"7047 ffde", ((0x1010, 0x1012),), True, id="the call starts with marked bytes"
+		),
+	],
+)
+def test_a_function_that_ends_in_a_call_runs_into_the_next_only_if_the_call_returns(
+	callee: str, data_in_code: tuple[tuple[int, int], ...], falls: bool
+) -> None:
+	program = build_program(
+		Machine.EM_ARM,
+		(
+			("before", 0x1000, 4),
+			("next", 0x1004, 2),
+			("caller", 0x1008, 6),
+			("callee", 0x1010, len(bytes.fromhex(callee))),
+		),
+		sections={
+			0x1000: bytes.fromhex(f"00f006f8 0047 00bf 43f20100 fae7 00bf {callee}"),
+		},
+		pointer_size=4,
+		data_in_code=data_in_code,
+	)
+	(site,) = extract_call_sites(program)
+	assert tracked_values(site) == (set[int]() if falls else {0x3001})
+
+
+@pytest.mark.parametrize(
+	"instruction",
+	[
+		pytest.param("f8bd0a00", id="rfeia sp!"),
+		pytest.param("e160006e", id="eret"),
+		pytest.param("e7ffdefe", id="trap"),
+	],
+)
+def test_no_path_goes_on_past_an_exception_return_or_a_trap(instruction: str) -> None:
+	code = a32(f"{instruction} e12fff33 e12fff1e")
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("leaves", 0x1000, len(code)),),
+			sections={0x1000: code},
+			pointer_size=4,
+			arm_code=((0x1000, 0x1000 + len(code)),),
+		)
+	)
+	assert isinstance(site.target, Unreached)
+
+
+@pytest.mark.parametrize(
+	("branch", "entered", "targets"),
+	[
+		pytest.param("02e0", "43f20103 9847 7047", set[int](), id="between the value and the call"),
+		pytest.param("02e0", "00bf 00bf 43f20103 9847", {0x3001}, id="before the value"),
+		pytest.param(
+			"02e0", "7047 00bf 43f20103 9847", {0x3001}, id="where the start does not reach"
+		),
+		pytest.param(
+			"03e0", "43f20103 01e0 00f003f8 9847", {0x3001}, id="where the call is not reached"
+		),
+	],
+)
+def test_a_branch_into_a_functions_middle_reaches_its_sites_with_nothing_known(
+	branch: str, entered: str, targets: set[int]
+) -> None:
+	code = bytes.fromhex(f"{branch} 00bf {entered}").ljust(0x14, b"\0") + bytes.fromhex("fee7")
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(
+				("enters", 0x1000, 4),
+				("entered", 0x1004, len(bytes.fromhex(entered))),
+				("halt", 0x1014, 2),
+			),
+			sections={0x1000: code},
+			pointer_size=4,
+		)
+	)
+	assert tracked_values(site) == targets
+
+
+@pytest.mark.parametrize(
+	"code",
+	[
+		pytest.param("10b5 0446 00f002f8 a047 10bd 7047", id="before the call through one"),
+		pytest.param("10b5 0446 00f001f8 00bf a047 10bd", id="onto the path to the call"),
+	],
+)
+def test_a_call_into_a_functions_own_middle_leaves_its_arguments_known(code: str) -> None:
+	"""``f: push {r4, lr}; mov r4, r0; bl mid; ...; blx r4``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("caller", 0x1000, 10), ("f", 0x100C, len(bytes.fromhex(code)))),
+			sections={0x1000: bytes.fromhex(f"43f20100 00f002f8 fee7 00bf {code}")},
+			pointer_size=4,
+		)
+	)
+	assert tracked_values(site) == {0x3001}
+
+
+@pytest.mark.parametrize(
+	("before", "code"),
+	[
+		pytest.param(
+			"01e0 00bf", "00bf 43f20103 0193 7860 019b 9847", id="a branch into the middle"
+		),
+		pytest.param("43f20103 0193", "00bf 7860 019b 9847", id="a fall into the start"),
+		pytest.param(
+			"82b0 00af", "43f20103 0193 7860 019b 9847", id="a fall below a frame r7 points at"
+		),
+	],
+)
+def test_a_register_control_arrives_with_may_point_at_the_frame(before: str, code: str) -> None:
+	"""``str r0, [r7, #4]`` between a store to ``[sp, #4]`` and the call through what it holds."""
+	start = 0x1000 + len(bytes.fromhex(before))
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("before", 0x1000, start - 0x1000), ("next", start, len(bytes.fromhex(code)))),
+			sections={0x1000: bytes.fromhex(before + code)},
+			pointer_size=4,
+		)
+	)
+	assert tracked_values(site) == set()
+
+
+@pytest.mark.parametrize(
+	("returns", "falls"),
+	[
+		pytest.param("7447", False, id="bxns lr"),
+		pytest.param("00bf", True, id="nop"),
+	],
+)
+def test_a_return_to_the_nonsecure_state_ends_the_path(returns: str, falls: bool) -> None:
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("secure", 0x1000, 2), ("next", 0x1002, 2), ("caller", 0x1004, 8)),
+			sections={0x1000: bytes.fromhex(f"{returns} 0047 43f20100 fff7fbff")},
+			pointer_size=4,
+		)
+	)
+	assert tracked_values(site) == (set[int]() if falls else {0x3001})
+
+
+@pytest.mark.parametrize(
+	("functions", "code"),
+	[
+		pytest.param(
+			(("outer", 0x1000, 10), ("inner", 0x1004, 2), ("caller", 0x100A, 6)),
+			"43f20100 00bf 8047 7047 fff7fbff fee7",
+			id="out of a function inside another",
+		),
+		pytest.param(
+			(("f", 0x1000, 8), ("next", 0x1008, 2), ("caller", 0x100A, 8)),
+			"00f001f8 7047 00bf 0047 43f20100 fff7fbff",
+			id="out of a block only its own function calls",
+		),
+		pytest.param(
+			(
+				("f", 0x1000, 10),
+				("next", 0x100A, 2),
+				("caller", 0x100C, 8),
+				("stop", 0x1014, 2),
+			),
+			"00f002f8 00f006f8 00bf 0047 43f20100 fff7fbff fee7",
+			id="out of a block only its own function calls, after a call that never returns",
+		),
+		pytest.param(
+			(("before", 0x1000, 4), ("next", 0x1004, 2)),
+			"43f20100 0047",
+			id="into a function nothing calls",
+		),
+	],
+)
+def test_a_fall_reaches_the_code_it_runs_into_with_nothing_known(
+	functions: tuple[tuple[str, int, int], ...], code: str
+) -> None:
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM, functions, sections={0x1000: bytes.fromhex(code)}, pointer_size=4
+		)
+	)
+	assert tracked_values(site) == set()
+
+
+@pytest.mark.parametrize(
+	"f",
+	[
+		pytest.param("7047 43f20100 00f003f8 fee7 7047", id="from code nothing enters"),
+		pytest.param("7047 43f20100 00f003f8 f0e7 7047", id="from code only it enters"),
+	],
+)
+def test_a_call_only_an_entered_middle_makes_keeps_its_target(f: str) -> None:
+	"""``h: bx lr; b f + 2``, ``f: bx lr; movw r0, #0x3001; bl g; ...``, ``g: bx r0``, and a call of ``g``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("h", 0x1000, 4), ("caller", 0x1004, 10), ("f", 0x1014, 14), ("g", 0x1024, 2)),
+			sections={
+				0x1000: bytes.fromhex(
+					f"7047 08e0 43f20500 00f00cf8 fee7 000000000000 {f} 0000 0047"
+				)
+			},
+			pointer_size=4,
+		)
+	)
+	assert tracked_values(site) == set()
+
+
+@pytest.mark.parametrize(
+	("last", "targets"),
+	[
+		pytest.param("00bf00bf", set[int](), id="bytes nothing loads"),
+		pytest.param("dff80400", {0x3001}, id="a word it loads"),
+	],
+)
+def test_the_function_after_marked_bytes_is_entered_with_nothing_known(
+	last: str, targets: set[int]
+) -> None:
+	"""``before: nop; nop; last; .word 0; next: bx r0``, and a call of ``next`` with ``r0`` known."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("before", 0x1000, 0x10), ("next", 0x1010, 2), ("caller", 0x1012, 8)),
+			sections={
+				0x1000: bytes.fromhex(f"{last} 00bf00bf 00000000 00000000 0047 43f20100 fff7fbff")
+			},
+			pointer_size=4,
+			data_in_code=((0x1008, 0x1010),),
+		)
+	)
+	assert tracked_values(site) == targets
+
+
+@pytest.mark.parametrize(
+	("middle", "targets"),
+	[
+		pytest.param("00bf", set[int](), id="a fall into it"),
+		pytest.param("7047", {0x3001}, id="no fall into it"),
+	],
+)
+def test_a_thread_entry_other_code_runs_into_is_entered_with_nothing_known(
+	middle: str, targets: set[int]
+) -> None:
+	"""``before: bl mid; bx lr; mid: middle``, ``worker: bx r0``."""
+	(site,) = resolve(
+		build_program(
+			Machine.EM_ARM,
+			(("before", 0x1000, 8), ("worker", 0x1008, 2)),
+			sections={
+				0x1000: bytes.fromhex(f"00f001f8 7047 {middle} 0047"),
+				0x2000: bytes.fromhex("09100000"),
+			},
+			pointer_size=4,
+		),
+		RtosModel(
+			name="test",
+			evidence=(),
+			threads=(
+				ThreadRoot(
+					name="thread",
+					entry=Address(0x1009),
+					entry_slot=Address(0x2000),
+					arguments=(Address(0x3001),),
+				),
+			),
+			trampoline=None,
+		),
+	).sites
+	assert tracked_values(site) == targets
+
+
+@pytest.mark.parametrize(
+	("calls_other", "targets"),
+	[
+		pytest.param(False, {0x3001}, id="in code the thread doesn't run"),
+		pytest.param(True, set[int](), id="in code the thread runs"),
+	],
+)
+def test_a_thread_finds_nothing_known_only_where_it_enters_a_middle_itself(
+	calls_other: bool, targets: set[int]
+) -> None:
+	"""``trampoline: bl f; ...``, ``f: nop; bx r0``, ``other: b f + 2``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("trampoline", 0x1000, 10), ("f", 0x100A, 4), ("other", 0x100E, 2)),
+		sections={
+			0x1000: bytes.fromhex(
+				f"00f003f8 {'00f003f8' if calls_other else '00bf00bf'} fee7 00bf 0047 fde7"
+			)
+		},
+		pointer_size=4,
+	)
+	model = RtosModel(
+		name="test",
+		evidence=(),
+		threads=(
+			ThreadRoot(
+				name="thread",
+				entry=Address(0x3001),
+				entry_slot=Address(0x2000),
+				arguments=(),
+			),
+		),
+		trampoline="trampoline",
+	)
+	(site,) = resolve(program, model).threads["thread"].sites
+	assert tracked_values(site) == targets
 
 
 @pytest.mark.parametrize(
@@ -293,6 +635,20 @@ def test_a_site_only_the_fall_through_out_of_an_inlined_noreturn_copy_reaches_is
 	assert [
 		(site.site_address, isinstance(site.target, Dead)) for site in extract_call_sites(program)
 	] == [(0x1004, dead)]
+
+
+def test_a_loop_that_ends_an_inlined_noreturn_copy_and_its_function_keeps_its_back_edge() -> None:
+	"""``f: movw r3, #0x3001; 1: blx r3; movw r3, #0x4001; subs r4, #1; bne 1b``."""
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("f", 0x1000, 14),),
+			sections={0x1000: bytes.fromhex("43f20103 9847 44f20103 013c fad1")},
+			pointer_size=4,
+			noreturn_inlines=(((0x1000, 0x100E),),),
+		)
+	)
+	assert tracked_values(site) == {0x3001, 0x4001}
 
 
 @pytest.mark.parametrize(

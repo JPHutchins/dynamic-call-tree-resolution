@@ -205,12 +205,20 @@ CONFIG_LOOP_IMAGES = tuple(
 	for level in ARM_LEVELS
 )
 
+ASSEMBLY_LEAVES_IMAGES = tuple(
+	Image(source="assembly_leaves.c", platform=platform, flags=(level, *variant))
+	for platform in (Platform.CORTEX_M3, Platform.CORTEX_A15)
+	for variant in ((), ("-DMIDDLE",))
+	for level in ARM_LEVELS
+)
+
 CANDIDATES = (
 	*(
 		cell
 		for source, caller in (*ARM_CASES, ("predicated_call.c", "predicated_call_case"))
 		for cell in _arm(Platform.CORTEX_M3, source, caller, {})
 	),
+	*((Case(image=image, caller="run"), ()) for image in ASSEMBLY_LEAVES_IMAGES),
 	*(
 		(Case(image=image, caller="run"), ())
 		for image in CONFIG_LOOP_IMAGES
