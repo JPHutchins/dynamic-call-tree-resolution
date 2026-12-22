@@ -118,17 +118,17 @@ wheels = [
 
 [[package]]
 name = "camas"
-version = "0.1.30"
+version = "0.1.34"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b5/5d/b6c65ee50b52927284c29845a25a25df306e0983d3181ad5beb08dee51ed/camas-0.1.30.tar.gz", hash = "sha256:62aaf489738825c0b6072535d4c3367b0ad7555b0e9d54c476b7ee08d5dfaa4e", size = 256821, upload-time = "2026-10-09T04:54:41.487Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a0/75/1aa4f71a3e596b8dac212f32d072be17f60d63167e842f1a0beba3a05176/camas-0.1.34.tar.gz", hash = "sha256:cdf1af71d6e9da90141093a6b5ed75a3ec79bab80b41c73c09ae647bbb383990", size = 298893, upload-time = "2026-12-22T07:20:43.944Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/94/94/2f253dc8cc8745ce23871b585f40dbf02b101333e8028477d6910fb37c3f/camas-0.1.30-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:13b63ebd0ef4d54f9743bdd9a2bc1fe72215d57777e8657e864f49f5df7f4faf", size = 851644, upload-time = "2026-10-09T04:54:29.206Z" },
-    { url = "https://files.pythonhosted.org/packages/4b/e3/d2b311150af4f55d62a5bb509f2163a6311b363ae88b6612eb1d59b3c85d/camas-0.1.30-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d021645ccc8f2f5f6876237b92751af5c0ae90021dc6a2c5f9ba40b78f91721a", size = 1213466, upload-time = "2026-10-09T04:54:30.841Z" },
-    { url = "https://files.pythonhosted.org/packages/27/f5/0e3c7be817798aaa25c73ee6815caa110e722716c29c9e68245576abf6ac/camas-0.1.30-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f9b8993dd3efd6e6ba4936a4f3b3a277612132e63fe80cd7a1c89be2589b16ac", size = 1257859, upload-time = "2026-10-09T04:54:32.61Z" },
-    { url = "https://files.pythonhosted.org/packages/83/54/797174a0dc2009180695f21aee91cba3665f52dea379f4abeb95a5a3b3de/camas-0.1.30-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:13feefe0a7a5aceed21c5a66644062ff84f3b6d7a885310ae383e60dd9c9fd73", size = 1229954, upload-time = "2026-10-09T04:54:34.165Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/8b/2d3d50ff85c36766a2d3779671f1fb3816a0f5b004a4bfe1d5ee43151735/camas-0.1.30-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:6344136be28e9ad98fae1315347c11d0b5cd7e8f0c888598d3fd0f84244143dd", size = 1253782, upload-time = "2026-10-09T04:54:36.094Z" },
-    { url = "https://files.pythonhosted.org/packages/cf/a6/d3aa6ef5a3a1e81ebfafa99a3ca8cccfc89bcf2d10eb9736a88cfc9126c0/camas-0.1.30-cp314-cp314-win_amd64.whl", hash = "sha256:ddff90ca9cff4e999b207ed179241573cdcdf2db0c811b8478f774635e1d91d8", size = 712877, upload-time = "2026-10-09T04:54:37.928Z" },
-    { url = "https://files.pythonhosted.org/packages/dc/e4/ae2ea46867c4f3a2aed4732ba27cf273da9d880ff339d3ec5b88834a61c5/camas-0.1.30-cp314-cp314-win_arm64.whl", hash = "sha256:43ecb4aaef5319619bce85924fabbdf71a8d50c96ceb3841c9da304a93b2900b", size = 681634, upload-time = "2026-10-09T04:54:39.471Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/4e/eadece9a54e591cd143701a0847669d92d368f8a24a0e7d8f80b6c72b658/camas-0.1.34-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:734ffd749c6b6cf0053d76922c7d390ffc0c3acbf64e96841a681135ed01c9e5", size = 949034, upload-time = "2026-12-22T07:20:34.214Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/ed/66078a31b8554176bf903af523f4b911958c59fcb8b87cca0c4d57b42671/camas-0.1.34-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1b5323af18cc7df8ca785bfef67b224e34e6a45e49f0e31d48d771e810ec9f29", size = 1584647, upload-time = "2026-12-22T07:20:35.563Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/c5/fb72985853f4613354e0a3568ecd03e01c31b0f9960b3128a22f297ee92d/camas-0.1.34-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c547fc467b00bff2863f46ab5b3cff30e08496276ffa33bc2ae231282bd2bbad", size = 1615051, upload-time = "2026-12-22T07:20:36.991Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/4c/ffe5836df364238bb670379279984e96ee952f56420de55fdab421208cf0/camas-0.1.34-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:d3473d44572c67f4c1a1980303aa8ac638420de4449796f5f4ef143fbe8e6c55", size = 1609927, upload-time = "2026-12-22T07:20:38.419Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/0f/47fd28df1f1257c2309194897f33f4d1a75365b3d4c23e1028865a5a0d24/camas-0.1.34-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:97a6b4bdb3c142a81bbe746845bbb7e03d8a73d281613babac8a826aa9a01f0a", size = 1633619, upload-time = "2026-12-22T07:20:39.883Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/59/32cc3036a867fcced643dfd42428d7d49a222f892499cc85cd0704042859/camas-0.1.34-cp314-cp314-win_amd64.whl", hash = "sha256:63c3e8f594bf19f30b0778378d27b785fd2760d430d34dbd571744cdd8b32cb1", size = 811712, upload-time = "2026-12-22T07:20:41.406Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/4e/b29eb4edd5b6ac9d22e91f16eb1e2a4dffef7b7ddfcc5b7b86e85754af5c/camas-0.1.34-cp314-cp314-win_arm64.whl", hash = "sha256:77e3269f1ce5910b389ea159ff33c57e70d24c03850d414d9b83d0eb96ff721b", size = 781696, upload-time = "2026-12-22T07:20:42.686Z" },
 ]
 
 [package.optional-dependencies]
@@ -611,7 +611,7 @@ build = [
 ]
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.25" },
-    { name = "camas", extras = ["mcp"], specifier = ">=0.1.30" },
+    { name = "camas", extras = ["mcp"], specifier = ">=0.1.34" },
     { name = "mypy", specifier = ">=2.3.1" },
     { name = "puncover", specifier = "==0.8.0" },
     { name = "pyright", specifier = ">=1.1.414" },

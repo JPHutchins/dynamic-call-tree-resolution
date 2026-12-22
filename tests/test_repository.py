@@ -6,6 +6,7 @@
 import os
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import msgspec
@@ -83,7 +84,7 @@ def test_ci_hands_each_check_job_one_python_version_from_the_variants_matrix() -
 		type=dict[str, tuple[dict[str, str], ...]],
 	)
 	assert (
-		"uvx camas --github-matrix=variants" in workflow,
+		f"uvx camas@{version('camas')} --github-matrix=variants" in workflow,
 		"matrix.PY" in workflow,
 		sorted(variant["PY"] for variant in matrix["include"]),
 	) == (True, True, sorted((REPOSITORY_ROOT / ".python-version").read_text().split()))

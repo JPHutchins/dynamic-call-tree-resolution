@@ -1,5 +1,7 @@
 .venv/
 .camas/
+.claude/settings.local.json
+.claude/worktrees/
 build/
 testbeds/modules/
 testbeds/zephyr/
