@@ -15,6 +15,7 @@ from dynamic_call_tree_resolution.loader.dwarf import (
 	every_die,
 	exprloc,
 	int_value,
+	plus_uconst,
 	string_value,
 )
 from dynamic_call_tree_resolution.loader.layouts import (
@@ -120,7 +121,14 @@ def _location_address(die: DIE, pointer_size: int, byte_order: ByteOrder) -> Add
 	operations = exprloc(location)
 	if not operations or operations[0] != DW_OP_ADDR:
 		return None  # pragma: no cover
-	return Address(int.from_bytes(bytes(operations[1 : 1 + pointer_size]), byte_order))
+	address = Address(int.from_bytes(bytes(operations[1 : 1 + pointer_size]), byte_order))
+	after_address = operations[1 + pointer_size :]
+	return address if not after_address else _merged_address(address, plus_uconst(after_address))
+
+
+def _merged_address(block: Address, offset: int | None) -> Address | None:
+	"""Where a variable LLVM merged into a block is, unless the linker dropped the block."""
+	return Address(block + offset) if block != 0 and offset is not None else None
 
 
 def _byte_size_of(die: DIE) -> int:

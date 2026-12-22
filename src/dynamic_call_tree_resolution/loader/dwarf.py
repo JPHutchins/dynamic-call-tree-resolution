@@ -92,21 +92,20 @@ def attr_string(value: str | bytes) -> str:
 	return value if isinstance(value, str) else value.decode()  # pragma: no branch
 
 
-def _uleb128(data: list[int]) -> int:
-	return sum(
-		(byte & 0x7F) << (7 * index)
-		for index, byte in enumerate(
-			data[
-				: next((index for index, byte in enumerate(data) if not byte & 0x80), len(data)) + 1
-			]
-		)
-	)
-
-
-def plus_uconst(expression: list[int]) -> int | None:
-	"""The offset a DWARF 2 member location adds to its struct's address.
+def plus_uconst(operations: list[int]) -> int | None:
+	"""The offset the operations add to an address, when adding it is all they do.
 
 	>>> plus_uconst([0x23, 0x08]), plus_uconst([0x23, 0x90, 0x01]), plus_uconst([0x10, 0x08])
 	(8, 144, None)
+	>>> plus_uconst([0x23, 0x08, 0x9F]), plus_uconst([0x23, 0x90]), plus_uconst([0x23])
+	(None, None, None)
 	"""
-	return _uleb128(expression[1:]) if expression[:1] == [_DW_OP_PLUS_UCONST] else None
+	return _whole_uleb128(operations[1:]) if operations[:1] == [_DW_OP_PLUS_UCONST] else None
+
+
+def _whole_uleb128(data: list[int]) -> int | None:
+	return (
+		sum((byte & 0x7F) << (7 * index) for index, byte in enumerate(data))
+		if data and [byte for byte in data if not byte & 0x80] == data[-1:]
+		else None
+	)
