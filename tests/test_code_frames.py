@@ -15,7 +15,7 @@ from dynamic_call_tree_resolution.cli import stack
 from dynamic_call_tree_resolution.vsa.cfg import control_flow_graphs, function_falls
 from dynamic_call_tree_resolution.vsa.frames import code_depths, code_measure
 from tests.programs import build_program
-from tests.toolchains import FIXTURES, build_cortex_m3
+from tests.toolchains import FIXTURES, build_cortex_m3, run_cortex_m3
 
 if TYPE_CHECKING:
 	from pathlib import Path
@@ -260,6 +260,97 @@ def test_a_threads_own_tree_holds_the_function_its_assembly_runs_into(
 		"calls +256 = 260 bytes via binary (measured)",
 		"(exception frame) +36 = 296 bytes",
 	]
+
+
+@pytest.mark.parametrize(
+	("first", "observed", "rows"),
+	[
+		pytest.param(
+			"nop\\n nop",
+			("256 bytes deeper",),
+			{
+				"tid: 320 bytes (exception frame: 36 bytes)",
+				"reset: 308 bytes",
+			},
+			id="into the next function",
+		),
+		pytest.param(
+			"nop",
+			("256 bytes deeper",),
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into the padding after it",
+		),
+		pytest.param(
+			"b second + 2",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into another's middle",
+		),
+		pytest.param(
+			"b stray",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into code without a symbol type",
+		),
+		pytest.param(
+			"push {lr}\\n adr lr, 1f + 1\\n b returns\\n 1: ldr lr, [sp], #4\\n b second + 2",
+			None,
+			{
+				"tid: unbounded, at least 56 bytes (unmeasured: 1, exception frame: 36 bytes)",
+				"reset: unbounded, at least 44 bytes (unmeasured: 1)",
+			},
+			id="into another's middle, from code only a return reaches",
+		),
+	],
+)
+def test_no_exact_row_leaves_out_what_a_recorded_function_runs_into(
+	tmp_path: Path,
+	capsys: pytest.CaptureFixture[str],
+	first: str,
+	observed: tuple[str, ...] | None,
+	rows: set[str],
+) -> None:
+	elf = build_cortex_m3(
+		(FIXTURES / "recorded_falls.c",),
+		tmp_path / "image.elf",
+		"-g",
+		"-O2",
+		"-fno-toplevel-reorder",
+		"-fstack-usage",
+		"-fcallgraph-info=su,da",
+		f'-DFIRST="{first}"',
+	)
+	assert observed is None or tuple(run_cortex_m3(elf).stdout.splitlines()) == observed
+	stack(tmp_path, elf)
+	assert rows <= set(capsys.readouterr().out.splitlines())
+
+
+def test_a_recorded_functions_end_is_where_its_code_ends_whatever_its_symbol_is_called(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	"""``fail`` ends in a call through a pointer that only ever reaches ``stop``, which loops."""
+	stack(
+		tmp_path,
+		build_cortex_m3(
+			(FIXTURES / "recorded_ends.c",),
+			tmp_path / "image.elf",
+			"-g",
+			"-O2",
+			"-fno-toplevel-reorder",
+			"-fstack-usage",
+			"-fcallgraph-info=su,da",
+		),
+	)
+	assert {"reset: 280 bytes", "handler: 256 bytes"} <= set(capsys.readouterr().out.splitlines())
 
 
 def test_a_function_that_branches_through_a_register_stays_unmeasured(

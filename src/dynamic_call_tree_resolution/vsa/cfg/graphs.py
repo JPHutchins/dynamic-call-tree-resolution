@@ -33,8 +33,8 @@ from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	function_graph,
 	predecessors,
 	reachable_blocks,
-	returning_blocks,
 )
+from dynamic_call_tree_resolution.vsa.cfg.exits import outside_target, reachable_from_outside
 from dynamic_call_tree_resolution.vsa.cfg.jump_tables import (
 	dispatches_indirectly,
 )
@@ -70,6 +70,15 @@ def _function_address(function: Function) -> Address:
 def control_flow_graphs(program: Program) -> dict[Address, FunctionGraph]:
 	decoders = disassemblers(program.arm_core)
 	by_start = functions_by_start(program)
+	first_graphs = {
+		start: _first_graph(
+			program, decoders, start, _with_extent(program, by_start, start, functions)
+		)
+		for start, functions in groupby(
+			sorted(program.functions.values(), key=_function_address),
+			key=partial(_code_start, program.machine),
+		)
+	}
 	return _keep_reached_falls(
 		program,
 		_cut_noreturn_inline_exits(
@@ -79,35 +88,11 @@ def control_flow_graphs(program: Program) -> dict[Address, FunctionGraph]:
 				_with_entries(
 					program,
 					decoders,
-					{
-						start: graph
-						for start, functions in groupby(
-							sorted(program.functions.values(), key=_function_address),
-							key=partial(_code_start, program.machine),
-						)
-						if (
-							graph := _first_graph(
-								program,
-								decoders,
-								start,
-								_with_extent(program, by_start, start, functions),
-							)
-						)
-						is not None
-					},
+					{start: graph for start, graph in first_graphs.items() if graph is not None},
 				),
 			),
 		),
 	)
-
-
-def function_falls(graphs: Mapping[Address, FunctionGraph]) -> dict[Address, Address]:
-	"""Where control runs past the end of each function that lets it."""
-	return {
-		start: falls
-		for start, graph in graphs.items()
-		if (falls := graph.blocks[-1].falls) is not None
-	}
 
 
 def _with_extent(
@@ -168,7 +153,7 @@ def _entered_addresses(
 		target
 		for target in (
 			*(
-				_outside_target(block.instructions[-1], machine, own, graph)
+				outside_target(block.instructions[-1], machine, own, graph)
 				for block in graph.blocks
 			),
 			graph.blocks[-1].falls,
@@ -177,40 +162,14 @@ def _entered_addresses(
 	)
 
 
-def _outside_target(
-	instruction: CsInsn, machine: Machine, own: AbstractSet[Address], graph: FunctionGraph
-) -> Address | None:
-	target = _transfer_target(instruction, machine)
-	return None if target is None or target in own or _holds_code_at(graph, target) else target
-
-
-def _transfer_target(instruction: CsInsn, machine: Machine) -> Address | None:
-	callee = call_target(instruction, machine)
-	branch = branch_target(instruction, machine)
-	return (
-		normalized(Address(callee), machine)
-		if callee is not None
-		else normalized(Address(branch.target), machine)
-		if branch is not None
-		else None
-	)
-
-
-def _holds_code_at(graph: FunctionGraph, address: Address) -> bool:
-	return any(block.start <= address <= block.instructions[-1].address for block in graph.blocks)
-
-
 def _split_at(
 	program: Program,
 	decoders: Mapping[InstructionSet, Cs],
 	graphs: Mapping[Address, FunctionGraph],
 	entered: frozenset[Address],
 ) -> Mapping[Address, FunctionGraph]:
-	entries = {
-		start: inside
-		for start, graph in graphs.items()
-		if (inside := _instructions_at(entered, graph))
-	}
+	inside = {start: _instructions_at(entered, graph) for start, graph in graphs.items()}
+	entries = {start: addresses for start, addresses in inside.items() if addresses}
 	found = frozenset(chain.from_iterable(entries.values()))
 	return {
 		start: _entering(
@@ -234,13 +193,14 @@ def _instructions_at(addresses: frozenset[Address], graph: FunctionGraph) -> tup
 
 def _entering(machine: Machine, entries: frozenset[Address], graph: FunctionGraph) -> FunctionGraph:
 	own = frozenset(block.start for block in graph.blocks)
+	targets = tuple(
+		outside_target(block.instructions[-1], machine, own, graph) for block in graph.blocks
+	)
 	return replace(
 		graph,
 		blocks=tuple(
-			replace(block, enters=target)
-			if (target := _outside_target(block.instructions[-1], machine, own, graph)) in entries
-			else block
-			for block in graph.blocks
+			replace(block, enters=target) if target in entries else block
+			for block, target in zip(graph.blocks, targets, strict=True)
 		),
 	)
 
@@ -251,17 +211,7 @@ def _keep_reached_falls(
 	starts = sorted(graphs)
 	entries = frozenset(flatmap(_entries, graphs.values()))
 	kept = {
-		start: graph
-		if (falls := graph.blocks[-1].falls) is None
-		else _with_last(
-			graph,
-			replace(
-				graph.blocks[-1],
-				falls_into=falls if falls in entries else _first_start_from(program, starts, falls),
-			),
-		)
-		if _runs_past_its_end(program, graph, falls)
-		else _with_last(graph, replace(graph.blocks[-1], falls=None))
+		start: _keep_reached_fall(program, starts, entries, graph)
 		for start, graph in graphs.items()
 	}
 	fallen_into = frozenset(graph.blocks[-1].falls_into for graph in kept.values())
@@ -269,6 +219,30 @@ def _keep_reached_falls(
 		start: replace(graph, fallen_into=True) if start in fallen_into else graph
 		for start, graph in kept.items()
 	}
+
+
+def _keep_reached_fall(
+	program: Program,
+	starts: Sequence[Address],
+	entries: frozenset[Address],
+	graph: FunctionGraph,
+) -> FunctionGraph:
+	last = graph.blocks[-1]
+	return (
+		graph
+		if last.falls is None
+		else _with_last(
+			graph,
+			replace(
+				last,
+				falls_into=last.falls
+				if last.falls in entries
+				else _first_start_from(program, starts, last.falls),
+			),
+		)
+		if _runs_past_its_end(program, graph, last.falls)
+		else _with_last(graph, replace(last, falls=None))
+	)
 
 
 def _entries(graph: FunctionGraph) -> tuple[Address, ...]:
@@ -298,9 +272,7 @@ def _with_last(graph: FunctionGraph, last: Block) -> FunctionGraph:
 
 
 def _runs_past_its_end(program: Program, graph: FunctionGraph, falls: Address) -> bool:
-	reachable = returning_blocks(
-		graph.blocks, (*graph.entries, *_called_blocks(program.machine, graph))
-	)
+	reachable = reachable_from_outside(program.machine, graph)
 	return graph.blocks[-1].start in reachable and not (
 		_covers(program.data_in_code, falls)
 		and any(
@@ -309,20 +281,6 @@ def _runs_past_its_end(program: Program, graph: FunctionGraph, falls: Address) -
 				block for block in graph.blocks if block.start in reachable
 			)
 		)
-	)
-
-
-def _called_blocks(machine: Machine, graph: FunctionGraph) -> Iterator[Address]:
-	"""The function's blocks that its own direct calls go to."""
-	called = frozenset(
-		normalized(Address(callee), machine)
-		for block in graph.blocks
-		if (callee := call_target(block.instructions[-1], machine)) is not None
-	)
-	return (
-		block.start
-		for block in graph.blocks
-		if any(block.start <= callee <= block.instructions[-1].address for callee in called)
 	)
 
 
@@ -384,6 +342,7 @@ def _cut_calls_that_never_return(
 				else block
 				for block in graph.blocks
 			),
+			returns=start not in never_returning,
 		)
 		for start, graph in graphs.items()
 	}

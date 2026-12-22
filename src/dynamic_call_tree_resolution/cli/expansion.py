@@ -38,6 +38,7 @@ from dynamic_call_tree_resolution.cli.measures import (
 	exception_priority_levels,
 	image_function_names,
 	own_thread_graphs,
+	recorded_exits,
 	register_callers,
 	resolved_callers,
 	stack_nodes,
@@ -190,18 +191,22 @@ def expand_from_elf(
 	unrecorded = unrecorded_sites(image, resolution.sites, (*in_image_edges, *register.edges))
 	graph_edges = (*artifacts.edges, *register.edges, *unrecorded)
 	complete = resolved_callers(image, resolution.sites, candidates.targets_by_caller, graph_edges)
-	expanded = expand_indirect_calls(
-		graph_edges,
-		candidates.targets_by_caller,
-		candidates.fallback,
-		narrowed_by_caller=narrowed_by_caller,
-		complete=complete,
+	exits = recorded_exits(image, resolution, artifacts.frames)
+	expanded = (
+		*expand_indirect_calls(
+			graph_edges,
+			candidates.targets_by_caller,
+			candidates.fallback,
+			narrowed_by_caller=narrowed_by_caller,
+			complete=complete,
+		),
+		*exits,
 	)
 	binary = _binary_edges(image, measure, expanded, artifacts.frames)
 	threads = thread_graph(
 		image,
 		model,
-		(*in_image_edges, *binary, *register.edges),
+		(*in_image_edges, *exits, *binary, *register.edges),
 		(*artifacts.frames, *register.frames),
 	)
 	nodes = stack_nodes(image, model)
@@ -215,7 +220,7 @@ def expand_from_elf(
 	)
 	return Expansion(
 		expanded=(*expanded, *binary, *code.edges, *threads.edges, *nodes.edges),
-		in_image_edges=(*in_image_edges, *unrecorded, *threads.edges, *nodes.edges),
+		in_image_edges=(*in_image_edges, *unrecorded, *exits, *threads.edges, *nodes.edges),
 		frames=(
 			*artifacts.frames,
 			*threads.frames,
@@ -237,6 +242,7 @@ def expand_from_elf(
 				(
 					*in_image_edges,
 					*unrecorded,
+					*exits,
 					*binary,
 					*_fall_edges(image, resolution.falls, (*register.edges, *code.edges)),
 				),

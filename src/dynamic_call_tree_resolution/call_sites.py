@@ -72,6 +72,8 @@ class ProgramResolution(Struct):
 	"""Where each store the analysis can't place is."""
 	falls: Mapping[Address, Address] = {}
 	"""Where control runs past the end of a function's code, by where the function starts."""
+	strays: Mapping[Address, frozenset[Address]] = {}
+	"""Where a function branches or calls to that no function starts at, by where it starts."""
 
 
 class CallerCandidates(Struct):
@@ -114,6 +116,7 @@ def resolve(
 		clobbered=analysis.context.global_writes.clobbered,
 		unplaced=analysis.unplaced,
 		falls=analysis.falls,
+		strays=analysis.strays,
 	)
 
 

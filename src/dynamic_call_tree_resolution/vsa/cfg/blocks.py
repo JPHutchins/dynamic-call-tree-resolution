@@ -84,6 +84,8 @@ class FunctionGraph(Struct):
 	"""The blocks past the start that control enters from another function."""
 	fallen_into: bool = False
 	"""Whether control can run into the start from the code before it, whose frame it then shares."""
+	returns: bool = True
+	"""Whether control may come back from a call of it."""
 
 
 def every_instruction(blocks: Iterable[Block]) -> Iterator[CsInsn]:

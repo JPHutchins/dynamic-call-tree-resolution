@@ -111,6 +111,43 @@ def register_callers(
 	)
 
 
+def recorded_exits(
+	image: Image, resolution: ProgramResolution, frames: tuple[StackUsage, ...]
+) -> tuple[CallEdge, ...]:
+	"""Where functions with a ``.su`` record run past their end, or branch to no function's start.
+
+	An address no function starts at becomes a node without a frame, so nothing bounds it.
+	"""
+	framed = frozenset(frame_key(frame.function) for frame in frames)
+	return tuple(
+		flatmap(
+			partial(_exit_edges, image, resolution),
+			(
+				start
+				for start in sorted(resolution.falls.keys() | resolution.strays.keys())
+				if start in image.names and frame_key(image.names[start]) in framed
+			),
+		)
+	)
+
+
+def _exit_edges(image: Image, resolution: ProgramResolution, start: Address) -> Iterator[CallEdge]:
+	return (
+		CallEdge(
+			caller=image.names[start], callee=_symbolized(image, address), kind=EdgeKind.BINARY
+		)
+		for address in chain(
+			(resolution.falls[start],) if start in resolution.falls else (),
+			sorted(resolution.strays.get(start, frozenset())),
+		)
+	)
+
+
+def _symbolized(image: Image, address: Address) -> str:
+	base = max(start for start in image.names if start <= address)
+	return image.names[base] if base == address else f"{image.names[base]}+{address - base:#x}"
+
+
 def _start_edges(
 	image: Image,
 	sites_by_start: Mapping[Address, int],
