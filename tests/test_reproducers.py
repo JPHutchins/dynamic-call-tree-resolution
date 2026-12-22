@@ -54,6 +54,7 @@ from tests.decode_oracle import (
 	unreadable,
 )
 from tests.dwarf_call_values import checked
+from tests.programs import span
 from tests.sites import tracked_values
 from tests.toolchains import (
 	FIXTURES,
@@ -179,6 +180,7 @@ ARM_CASES: tuple[tuple[str, str], ...] = (
 	("section_walk.c", "walk"),
 	("cast_handler.c", "main"),
 	("assembly_call.c", "run"),
+	("assembly_store.c", "run"),
 	("noreturn_call.c", "run"),
 	("stack_argument.c", "run"),
 	("stack_argument.c", "taken"),
@@ -548,6 +550,26 @@ def test_a_call_to_a_function_that_only_loops_has_no_fall_through(
 		for block in graph.blocks
 		if isinstance(block.condition, CallsNoReturn)
 	} >= {"run"}
+
+
+@pytest.mark.parametrize(
+	"image",
+	[
+		pytest.param(image, id=_image_id(image))
+		for image in IMAGES
+		if image.source == "assembly_store.c"
+	],
+)
+def test_a_store_only_unsized_assembly_makes_reaches_the_hook_c_calls_through(
+	image: Image, outcomes: Mapping[Image, Outcome]
+) -> None:
+	program = load(outcomes[image].elf)
+	(hook,) = (item for item in program.objects.values() if item.name == "hook")
+	resolution = resolve(program, only_tracked_writes=(span(hook.address, hook.address + 4),))
+	assert {
+		site.caller: frozenset(candidate.name for candidate in site.candidates)
+		for site in build_report(program, resolution.assignments, resolution.sites).call_sites
+	}["run"] == outcomes[image].observations["run"]
 
 
 @pytest.mark.parametrize(
