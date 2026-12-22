@@ -289,6 +289,30 @@ def test_cli_stack_with_elf_makes_each_static_thread_an_entry(
 	) == (["escaped_tid: 64 bytes", "rom_tid: 48 bytes"], [])
 
 
+def test_cli_stack_keeps_a_threads_row_when_a_local_holds_its_records_address(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	assert _tid_rows(tmp_path / "direct", capsys) == ["tid: 296 bytes (exception frame: 36 bytes)"]
+	assert _tid_rows(tmp_path / "through_local", capsys, "-DTHROUGH_LOCAL") == [
+		"tid: 296 bytes (exception frame: 36 bytes)"
+	]
+
+
+def _tid_rows(build_directory: Path, capsys: pytest.CaptureFixture[str], *flags: str) -> list[str]:
+	build_directory.mkdir()
+	elf = build_cortex_m3(
+		(FIXTURES / "reproducers" / "thread_through_local.c",),
+		build_directory / "image.elf",
+		"-g",
+		"-O2",
+		"-fstack-usage",
+		"-fcallgraph-info=su,da",
+		*flags,
+	)
+	stack(build_directory, elf)
+	return [row for row in capsys.readouterr().out.splitlines() if row.startswith("tid:")]
+
+
 def test_cli_stack_with_elf_bounds_each_thread_of_a_shared_entry_by_its_own_record(
 	tmp_path: Path,
 	fixture_elfs: dict[str, Path],
