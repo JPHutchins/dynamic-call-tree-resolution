@@ -58,13 +58,24 @@ class Block(Struct):
 	start: Address
 	instructions: tuple[CsInsn, ...]
 	successors: tuple[Address, ...]
-	condition: Conditional | CallsNoReturn | LeavesNoReturnInline | None
+	condition: Conditional | EntersCode | CallsNoReturn | LeavesNoReturnInline | None
 	falls: Address | None = None
 	"""Where control runs past the end of the function's code."""
 	falls_into: Address | None = None
 	"""The function's block there, or else the first function to start after it in the section."""
 	enters: Address | None = None
 	"""Where the block's direct call or branch enters a function past its start."""
+
+
+class EntersCode(Struct):
+	"""A block-ending direct branch with link to an address where no function starts."""
+
+	entered: tuple[Address, ...]
+	"""The block it goes to, when that is one of the function's."""
+	returned: tuple[Address, ...]
+	"""The block that code may return to; it can have changed any register and any frame slot."""
+	skipped: tuple[Address, ...]
+	"""The block a condition that fails goes on to instead."""
 
 
 class CallsNoReturn(Struct):
@@ -229,7 +240,7 @@ def _build_blocks(
 		branch.target
 		for instruction in instructions
 		if (branch := branch_target(instruction, machine)) is not None
-	).union(entries)
+	).union(entries, _called_addresses(instructions, machine))
 	entered = branched_to.union(
 		*(table.targets for table in dispatches.values() if table is not None)
 	)
@@ -309,6 +320,17 @@ def _build_blocks(
 		else block
 		for block in blocks
 	)
+
+
+def _called_addresses(instructions: tuple[CsInsn, ...], machine: Machine) -> frozenset[int]:
+	match machine.family:
+		case InstructionFamily.X86:
+			return frozenset()
+		case InstructionFamily.ARM:
+			callees = (call_target(instruction, machine) for instruction in instructions)
+			return frozenset(callee for callee in callees if callee is not None)
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
 def _is_skippable_trap(instructions: tuple[CsInsn, ...], index: int, machine: Machine) -> bool:

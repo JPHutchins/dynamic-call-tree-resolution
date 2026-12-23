@@ -155,6 +155,18 @@ def top_seed(machine: Machine) -> State:
 	)
 
 
+def nothing_known(writes: Writes) -> State:
+	return State(
+		registers={},
+		sp_offsets={},
+		stack={},
+		globals=replace(writes, values={}),
+		escaped=ESCAPED_ANYWHERE,
+		loaded_from={},
+		strided={},
+	)
+
+
 def join_states(current: State | None, incoming: State, *, lowest_tracked: bool) -> State:
 	if current is None:
 		return incoming

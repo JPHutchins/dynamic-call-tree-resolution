@@ -5,6 +5,7 @@
 
 from dynamic_call_tree_resolution.vsa.cfg.blocks import Block as Block
 from dynamic_call_tree_resolution.vsa.cfg.blocks import CallsNoReturn as CallsNoReturn
+from dynamic_call_tree_resolution.vsa.cfg.blocks import EntersCode as EntersCode
 from dynamic_call_tree_resolution.vsa.cfg.blocks import FunctionGraph as FunctionGraph
 from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	LeavesNoReturnInline as LeavesNoReturnInline,

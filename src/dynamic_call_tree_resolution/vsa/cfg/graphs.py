@@ -35,6 +35,7 @@ from dynamic_call_tree_resolution.vsa.cfg.exits import (
 	outside_target,
 	unaccounted_blocks,
 )
+from dynamic_call_tree_resolution.vsa.cfg.linked_code import with_linked_code
 from dynamic_call_tree_resolution.vsa.cfg.never_returns import cut_calls_that_never_return
 from dynamic_call_tree_resolution.vsa.cfg.operands import (
 	named_address,
@@ -76,14 +77,18 @@ def control_flow_graphs(program: Program) -> dict[Address, FunctionGraph]:
 				program,
 				cut_calls_that_never_return(
 					program,
-					_with_entries(
-						program,
-						decoders,
-						{
-							start: graph
-							for start, graph in first_graphs.items()
-							if graph is not None
-						},
+					with_linked_code(
+						program.machine,
+						_with_entries(
+							program,
+							decoders,
+							{
+								start: graph
+								for start, graph in first_graphs.items()
+								if graph is not None
+							},
+						),
+						by_start.keys(),
 					),
 				),
 			),

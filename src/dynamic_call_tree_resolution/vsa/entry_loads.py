@@ -14,10 +14,10 @@ from salix import Struct
 from dynamic_call_tree_resolution.model import Address, InstructionFamily
 from dynamic_call_tree_resolution.vsa.abi import (
 	ARM_ARGUMENT_REGISTERS,
-	ARM_DESCENDING_STORES,
 	ARM_MULTIPLE_STORES,
 	ARM_UNTRACKED_STORES,
 	arm_predicated,
+	arm_pushes,
 	is_data,
 	normalized,
 )
@@ -101,20 +101,13 @@ def _leaves_memory_alone(instruction: CsInsn) -> bool:
 		not is_data(instruction)
 		and instruction.id not in _CALLS
 		and (
-			_pushes(instruction)
+			arm_pushes(instruction)
 			or instruction.id in _LOADS
 			or (
 				instruction.id not in _REGISTER_LIST_STORES
 				and all(operand.type != arm_const.ARM_OP_MEM for operand in instruction.operands)
 			)
 		)
-	)
-
-
-def _pushes(instruction: CsInsn) -> bool:
-	return instruction.id in ARM_DESCENDING_STORES and (
-		instruction.id in (arm_const.ARM_INS_PUSH, arm_const.ARM_INS_VPUSH)
-		or (instruction.writeback and instruction.operands[0].reg == arm_const.ARM_REG_SP)
 	)
 
 

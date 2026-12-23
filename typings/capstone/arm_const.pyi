@@ -49,6 +49,7 @@ ARM_INS_MOVS: int
 ARM_INS_MOVT: int
 ARM_INS_MOVW: int
 ARM_INS_MSR: int
+ARM_INS_CPS: int
 ARM_INS_POP: int
 ARM_INS_PUSH: int
 ARM_INS_RBIT: int
