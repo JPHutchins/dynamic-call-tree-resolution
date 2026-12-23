@@ -12,6 +12,7 @@ import pytest
 from salix import replace
 
 from dynamic_call_tree_resolution import extract_call_sites, load
+from dynamic_call_tree_resolution.cli import stack
 from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.model import (
 	Address,
@@ -456,6 +457,48 @@ def test_no_target_is_left_out_where_a_branch_with_link_enters_code(
 
 
 @pytest.mark.parametrize(
+	("callee", "other"),
+	[
+		pytest.param(
+			"""push {r4, lr}
+			cmp r0, #0
+			beq 1f
+			bl 2f
+			1: bl forever
+			2: pop {r4, pc}""",
+			_RETURNS,
+			id="behind a long jump",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			cmp r0, #0
+			beq 1f
+			bl other + 2
+			1: bl forever""",
+			"""push {r4, lr}
+			pop {r4, pc}""",
+			id="in another function",
+		),
+	],
+)
+def test_a_function_returns_whose_only_return_a_branch_with_link_leads_to(
+	tmp_path: Path, callee: str, other: str
+) -> None:
+	elf = _linked_code(
+		tmp_path,
+		"""push {r4, lr}
+		bl callee
+		ldr r4, =two
+		blx r4
+		pop {r4, pc}""",
+		other,
+		callee,
+	)
+	assert run_cortex_m3(elf).stdout.splitlines() == ["two"]
+	assert _targets(load(elf)) == {"two"}
+
+
+@pytest.mark.parametrize(
 	"code",
 	[
 		pytest.param("10b500bf002801d000f001f800bf00bf10bd", id="behind the code it jumps over"),
@@ -596,6 +639,37 @@ def _target_names(names: Mapping[Address, str], site: CallSite) -> Iterator[str]
 			assert_never(unreachable)
 
 
+@pytest.mark.parametrize(
+	"callee",
+	[
+		pytest.param(
+			"push {lr}\\n cmp r0, #0\\n beq 1f\\n bl 2f\\n 1: bl forever\\n 2: pop {pc}",
+			id="behind a long jump",
+		),
+		pytest.param(
+			"push {lr}\\n bl 1f\\n b .\\n 1: pop {pc}", id="in a block the function calls"
+		),
+	],
+)
+def test_the_calls_after_a_function_whose_return_a_branch_with_link_leads_to_count(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str], callee: str
+) -> None:
+	elf = _linked_frames(tmp_path, f'-DCALLEE="{callee}"')
+	assert run_cortex_m3(elf).stdout.splitlines() == ["256 bytes deeper"]
+	stack(tmp_path, elf)
+	assert "reset: 296 bytes" in capsys.readouterr().out.splitlines()
+
+
+def test_what_gcc_reaches_by_a_long_jump_counts(
+	tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	elf = _linked_frames(tmp_path, "-mcpu=cortex-m0plus")
+	assert run_cortex_m3(elf).stdout.splitlines() == ["256 bytes deeper"]
+	stack(tmp_path, elf)
+	assert "reset: 304 bytes" in capsys.readouterr().out.splitlines()
+	assert _returned(load(elf), "callee") == [()]
+
+
 def _returned(program: Program, name: str) -> list[tuple[Address, ...]]:
 	"""Where the function's branches with link into code may come back to."""
 	(graph,) = (
@@ -606,3 +680,16 @@ def _returned(program: Program, name: str) -> list[tuple[Address, ...]]:
 		for block in graph.blocks
 		if isinstance(block.condition, EntersCode)
 	]
+
+
+def _linked_frames(tmp_path: Path, *flags: str) -> Path:
+	return build_cortex_m3(
+		(FIXTURES / "linked_frames.c",),
+		tmp_path / "image.elf",
+		"-g",
+		"-O2",
+		"-fno-toplevel-reorder",
+		"-fstack-usage",
+		"-fcallgraph-info=su,da",
+		*flags,
+	)

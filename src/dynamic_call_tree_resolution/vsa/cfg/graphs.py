@@ -22,6 +22,7 @@ from dynamic_call_tree_resolution.vsa.abi import (
 )
 from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	Block,
+	EntersCode,
 	FunctionGraph,
 	LeavesNoReturnInline,
 	blocks_from,
@@ -304,6 +305,7 @@ def _comes_back_from_a_trap(machine: Machine, graph: FunctionGraph, last: Block)
 			block.start
 			for block in graph.blocks
 			if block.instructions[-1].id in ARM_CALLS
+			and not isinstance(block.condition, EntersCode)
 			and not arm_predicated(block.instructions[-1])
 		),
 	)

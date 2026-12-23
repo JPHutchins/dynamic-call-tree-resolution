@@ -18,6 +18,7 @@ from tests.programs import a32, build_program
 from tests.toolchains import FIXTURES, build_cortex_m3, run_cortex_m3
 
 if TYPE_CHECKING:
+	from collections.abc import Mapping
 	from pathlib import Path
 
 
@@ -435,6 +436,28 @@ def test_an_inlined_noreturn_copy_ends_its_functions_path_only_at_the_functions_
 		).get(Address(0x1000))
 		== depth
 	)
+
+
+@pytest.mark.parametrize(
+	("code", "falls"),
+	[
+		pytest.param("dff80c90 00df 00f000f8 00bf00bf00bf", {0x1000: 0x1010}, id="its own middle"),
+		pytest.param("dff80c90 00df 00bf00bf00bf 00f004f8", {}, id="a function"),
+	],
+)
+def test_only_a_call_of_a_function_shows_that_a_trap_before_it_comes_back(
+	code: str, falls: Mapping[int, int]
+) -> None:
+	"""``f: ldr.w r9, 1f; svc 0; bl ...; 1: .word 0, 0; returns: bx lr``."""
+	program = build_program(
+		Machine.EM_ARM,
+		(("f", 0x1000, 0x18), ("returns", 0x1018, 2)),
+		sections={0x1000: bytes.fromhex(f"{code} 0000000000000000 7047")},
+		pointer_size=4,
+		data_in_code=((0x1010, 0x1018),),
+		noreturn_inlines=(((0x1004, 0x1010),),),
+	)
+	assert function_falls(control_flow_graphs(program)) == falls
 
 
 @pytest.mark.parametrize(
