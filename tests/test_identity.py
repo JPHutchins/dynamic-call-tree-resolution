@@ -5,21 +5,33 @@
 
 from __future__ import annotations
 
+import re
+from collections import Counter
+from functools import partial
+from itertools import chain
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 import pytest
 
 from dynamic_call_tree_resolution import load
-from dynamic_call_tree_resolution.callgraph import callgraph_files, edge_nodes
+from dynamic_call_tree_resolution.callgraph import callgraph_files, edge_nodes, node_locations
+from dynamic_call_tree_resolution.cli.artifacts import build_artifacts, loaded
+from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.identity import Joined, joined_to_image, stack_names
+from dynamic_call_tree_resolution.identity.records import node_name
 from dynamic_call_tree_resolution.model import Machine, SourceLocation
 from dynamic_call_tree_resolution.stack_analysis import frame_key
 from dynamic_call_tree_resolution.stack_usage import stack_usage_files
 from tests.programs import build_program
 
 if TYPE_CHECKING:
+	from collections.abc import Iterable, Iterator
 	from pathlib import Path
+
+	from dynamic_call_tree_resolution.callgraph import CallEdge, CallgraphFile
+	from dynamic_call_tree_resolution.model import Address, Program
+	from dynamic_call_tree_resolution.stack_usage import StackUsage
 
 
 @pytest.mark.image
@@ -30,12 +42,16 @@ def test_load_reads_each_functions_declaration_and_every_symbol_at_its_address(
 	assert (
 		[
 			(PurePosixPath(declaration.unit.source).parts[-7:], declaration.location)
-			for address in sorted(program.symbol_addresses["bus_fault.isra.0"])
-			for declaration in program.declarations[address]
+			for declaration in flatmap(
+				program.declarations.__getitem__,
+				sorted(program.symbol_addresses["bus_fault.isra.0"]),
+			)
 		],
 		sorted(
-			PurePosixPath(program.declarations[address][0].unit.source).name
-			for address in program.symbol_addresses["uart_stellaris_init"]
+			PurePosixPath(declaration.unit.source).name
+			for declaration in flatmap(
+				program.declarations.__getitem__, program.symbol_addresses["uart_stellaris_init"]
+			)
 		),
 		program.symbol_addresses["z_reschedule"] == program.symbol_addresses["reschedule"],
 		program.symbol_addresses["__l_vfprintf"].isdisjoint(program.declarations),
@@ -82,14 +98,7 @@ def test_two_functions_sharing_a_name_become_two_nodes_each_with_its_own_frame(
 	build_directory = zephyr_fixtures / "sensor-two-impl"
 	joined = _joined(build_directory, build_directory / "zephyr" / "zephyr.elf")
 	assert (
-		sorted(
-			{
-				name
-				for edge in joined.edges
-				for name in edge_nodes(edge)
-				if name.startswith("elapsed")
-			}
-		),
+		sorted({name for name in flatmap(edge_nodes, joined.edges) if name.startswith("elapsed")}),
 		sorted(
 			(usage.function, usage.bytes)
 			for usage in joined.frames
@@ -99,6 +108,102 @@ def test_two_functions_sharing_a_name_become_two_nodes_each_with_its_own_frame(
 		["elapsed@cortex_m_systick.c", "elapsed@timeout.c"],
 		[("uart_stellaris_init@soc_config.c", 0), ("uart_stellaris_init@uart_stellaris.c", 20)],
 	)
+
+
+def _framed_without_their_calls(
+	program: Program,
+	callgraphs: tuple[CallgraphFile, ...],
+	edges: Iterable[CallEdge],
+	frames: Iterable[StackUsage],
+) -> frozenset[str]:
+	names = stack_names(program)
+	return (
+		frozenset(
+			frame_key(names[address])
+			for address in flatmap(partial(_functions_that_call, program), callgraphs)
+			if address in names
+		)
+		& frozenset(frame_key(frame.function) for frame in frames)
+	) - frozenset(frame_key(edge.caller) for edge in edges)
+
+
+def _functions_that_call(program: Program, file: CallgraphFile) -> Iterator[Address]:
+	"""The functions a file has calls of: declared where a caller is, or alone of its name."""
+	callers = frozenset(edge.caller for edge in file.edges)
+	locations = frozenset(
+		location for title, location in node_locations(file).items() if title in callers
+	)
+	return chain(
+		(
+			address
+			for address, copies in program.declarations.items()
+			if any(
+				declaration.unit.source == file.source and declaration.location in locations
+				for declaration in copies
+			)
+		),
+		flatmap(
+			lambda addresses: addresses if len(addresses) == 1 else (),
+			(
+				program.symbol_addresses.get(node_name(file.source, caller), frozenset())
+				for caller in callers
+			),
+		),
+	)
+
+
+@pytest.mark.image
+@pytest.mark.parametrize(
+	"image",
+	[
+		"counter-su/zephyr/zephyr.exe",
+		*(
+			f"{testbed}/zephyr/zephyr.elf"
+			for testbed in (
+				"logger",
+				"sensor-threads",
+				"sensor-two-impl",
+				"synchronization",
+				"synchronization-r52",
+				"userspace",
+			)
+		),
+	],
+)
+def test_no_function_has_a_frame_without_its_calls(zephyr_fixtures: Path, image: str) -> None:
+	elf = zephyr_fixtures / image
+	artifacts = build_artifacts(elf.parents[1], loaded(elf))
+	assert not _framed_without_their_calls(
+		load(elf), callgraph_files(elf.parents[1]), artifacts.edges, artifacts.frames
+	)
+
+
+@pytest.mark.image
+@pytest.mark.parametrize(
+	("image", "clones"),
+	[("sensor-two-impl/zephyr/zephyr.elf", 7), ("counter-su/zephyr/zephyr.exe", 25)],
+)
+def test_every_clone_has_exactly_one_record(zephyr_fixtures: Path, image: str, clones: int) -> None:
+	elf = zephyr_fixtures / image
+	program = load(elf)
+	names = stack_names(program)
+	records = Counter(
+		frame.function
+		for frame in joined_to_image(
+			program,
+			names,
+			callgraph_files(elf.parents[1]),
+			stack_usage_files(elf.parents[1]),
+		).frames
+	)
+	addresses = frozenset(
+		chain.from_iterable(
+			starts
+			for name, starts in program.symbol_addresses.items()
+			if re.search(r"\.(isra|constprop|part|cold)\b", name)
+		)
+	)
+	assert (len(addresses), {records[names[address]] for address in addresses}) == (clones, {1})
 
 
 @pytest.mark.image
