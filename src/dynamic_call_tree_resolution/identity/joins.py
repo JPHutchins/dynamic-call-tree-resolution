@@ -14,7 +14,7 @@ from salix import Struct
 
 from dynamic_call_tree_resolution.callgraph import CallEdge
 from dynamic_call_tree_resolution.composition import flatmap
-from dynamic_call_tree_resolution.model import Address, Declaration
+from dynamic_call_tree_resolution.loader.definitions import CompilationUnit, Declaration
 from dynamic_call_tree_resolution.stack_analysis import frame_key
 from dynamic_call_tree_resolution.stack_usage import StackUsage
 from dynamic_call_tree_resolution.vsa.abi import normalized
@@ -22,7 +22,7 @@ from dynamic_call_tree_resolution.vsa.abi import normalized
 if TYPE_CHECKING:
 	from collections.abc import Callable, Iterator, Mapping
 
-	from dynamic_call_tree_resolution.model import Program, SourceLocation
+	from dynamic_call_tree_resolution.model import Address, Program, SourceLocation
 
 
 class Identities(Struct):
@@ -113,7 +113,7 @@ def _named(
 	known: Identities, unit: str, locations: Mapping[str, SourceLocation], name: str
 ) -> tuple[str, ...]:
 	match (
-		known.by_declaration.get(Declaration(unit=unit, location=location))
+		known.by_declaration.get(Declaration(unit=_named_unit(unit), location=location))
 		if (location := locations.get(name)) is not None
 		else None
 	):
@@ -133,6 +133,10 @@ def _copy_key(copy: _KeyedName) -> str:
 	return copy.key
 
 
+def _named_unit(name: str) -> CompilationUnit:
+	return CompilationUnit(source=name, directory="", recorded=True)
+
+
 def _addresses_by_declaration(program: Program) -> Mapping[Declaration, frozenset[Address]]:
 	return {
 		declaration: frozenset(declared.address for declared in group)
@@ -141,11 +145,12 @@ def _addresses_by_declaration(program: Program) -> Mapping[Declaration, frozense
 				(
 					_DeclaredAt(
 						declaration=Declaration(
-							unit=PurePosixPath(declaration.unit).name, location=declaration.location
+							unit=_named_unit(PurePosixPath(declaration.unit.source).name),
+							location=declaration.location,
 						),
 						address=address,
 					)
-					for address, declaration in program.declarations.items()
+					for address, (declaration, *_) in program.declarations.items()
 				),
 				key=_declared,
 			),

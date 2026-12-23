@@ -21,7 +21,8 @@ from dynamic_call_tree_resolution.identity import (
 	identities,
 	stack_names,
 )
-from dynamic_call_tree_resolution.model import Declaration, Machine, SourceLocation
+from dynamic_call_tree_resolution.loader.definitions import CompilationUnit, Declaration
+from dynamic_call_tree_resolution.model import Machine, SourceLocation
 from dynamic_call_tree_resolution.stack_analysis import frame_key
 from dynamic_call_tree_resolution.stack_usage import stack_usage_files, stack_usage_locations
 from tests.programs import build_program
@@ -32,13 +33,17 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.model import Program
 
 
+def _named_unit(name: str) -> CompilationUnit:
+	return CompilationUnit(source=name, directory="", recorded=True)
+
+
 def test_a_name_joins_by_declaration_then_by_symbol_then_by_its_copies_and_otherwise_stays() -> (
 	None
 ):
 	known = Identities(
 		by_declaration={
 			Declaration(
-				unit="a.c", location=SourceLocation(file="a.c", line=3, column=12)
+				unit=_named_unit("a.c"), location=SourceLocation(file="a.c", line=3, column=12)
 			): Address(0x10),
 		},
 		by_symbol={
@@ -75,12 +80,12 @@ def test_load_reads_each_functions_declaration_and_every_symbol_at_its_address(
 	program = load(zephyr_fixtures / "sensor-two-impl" / "zephyr" / "zephyr.elf")
 	assert (
 		[
-			(PurePosixPath(declaration.unit).parts[-7:], declaration.location)
+			(PurePosixPath(declaration.unit.source).parts[-7:], declaration.location)
 			for address in sorted(program.symbol_addresses["bus_fault.isra.0"])
-			for declaration in (program.declarations[address],)
+			for declaration in program.declarations[address]
 		],
 		sorted(
-			PurePosixPath(program.declarations[address].unit).name
+			PurePosixPath(program.declarations[address][0].unit.source).name
 			for address in program.symbol_addresses["uart_stellaris_init"]
 		),
 		program.symbol_addresses["z_reschedule"] == program.symbol_addresses["reschedule"],
@@ -106,7 +111,7 @@ def _joins(program: Program, build_directory: Path) -> Counter[Address]:
 		for location in node_locations(file).values()
 		if (
 			address := known.by_declaration.get(
-				Declaration(unit=file.path.name.removesuffix(".ci"), location=location)
+				Declaration(unit=_named_unit(file.path.name.removesuffix(".ci")), location=location)
 			)
 		)
 		is not None

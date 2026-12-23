@@ -16,13 +16,17 @@ from elftools.elf.elffile import ELFFile
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import flatmap
+from dynamic_call_tree_resolution.loader.definitions import (
+	Declaration,
+	compilation_unit,
+	file_names,
+)
 from dynamic_call_tree_resolution.loader.dwarf import (
 	die_name,
 	every_die,
 	int_value,
 )
 from dynamic_call_tree_resolution.loader.functions import (
-	file_names,
 	noreturn,
 	subprogram_size,
 )
@@ -42,6 +46,8 @@ if TYPE_CHECKING:
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 	from elftools.dwarf.lineprogram import LineState
 	from elftools.dwarf.ranges import RangeLists
+
+	from dynamic_call_tree_resolution.loader.definitions import CompilationUnit
 
 
 def line_spans(path: Path, locations: frozenset[SourceLocation]) -> tuple[LineSpan, ...]:
@@ -105,6 +111,71 @@ class _RowsAt(Struct):
 
 	address: Address
 	rows: tuple[LineState, ...]
+
+
+def line_declarations(
+	dwarf: DWARFInfo | None, functions: Iterable[Address]
+) -> dict[Address, frozenset[Declaration]]:
+	"""Every place the line table gives each function's start, absent when several units do."""
+	if dwarf is None:
+		return {}
+	starts = sorted(functions)
+	opened = {
+		address: frozenset(line.declaration for line in group)
+		for address, group in groupby(
+			sorted(flatmap(partial(_opening_lines, dwarf, starts), dwarf.iter_CUs())),
+			key=_opened_address,
+		)
+	}
+	return {
+		address: declarations
+		for address, declarations in opened.items()
+		if len({declaration.unit for declaration in declarations}) == 1
+	}
+
+
+class _OpeningLine(Struct, order=True):
+	"""The place a unit's line table gives the first instruction of a function."""
+
+	address: Address
+	declaration: Declaration
+
+
+def _opened_address(line: _OpeningLine) -> Address:
+	return line.address
+
+
+def _opening_lines(
+	dwarf: DWARFInfo, starts: Sequence[Address], unit: CompileUnit
+) -> Iterator[_OpeningLine]:
+	if not any(
+		bisect_left(starts, span.start) < bisect_left(starts, span.end)
+		for span in _die_spans(dwarf, unit, unit.get_top_DIE())
+	):
+		return
+	opened = frozenset(starts)
+	yield from flatmap(
+		partial(_opening_line, file_names(dwarf, unit), compilation_unit(unit)),
+		(
+			rows
+			for rows in flatmap(_rows_with_code, _linked_sequences(_unit_rows(dwarf, unit)))
+			if rows.address in opened
+		),
+	)
+
+
+def _rows_with_code(sequence: tuple[LineState, ...]) -> tuple[_RowsAt, ...]:
+	return tuple(rows for rows in _rows_at(sequence) if rows.address != sequence[-1].address)
+
+
+def _opening_line(
+	names: dict[int, str], unit: CompilationUnit, rows: _RowsAt
+) -> Iterator[_OpeningLine]:
+	return (
+		_OpeningLine(address=rows.address, declaration=Declaration(unit=unit, location=location))
+		for location in map(partial(_source_line, names), rows.rows)
+		if isinstance(location, SourceLocation)
+	)
 
 
 def _covering_address(covering: _Covering) -> Address:

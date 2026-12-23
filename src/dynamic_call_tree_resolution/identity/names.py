@@ -19,7 +19,8 @@ from dynamic_call_tree_resolution.vsa.abi import normalized
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
-	from dynamic_call_tree_resolution.model import Address, Declaration, Program
+	from dynamic_call_tree_resolution.loader.definitions import Declaration
+	from dynamic_call_tree_resolution.model import Address, Program
 
 
 class _KeyedStart(Struct, order=True):
@@ -54,7 +55,7 @@ def stack_names(program: Program) -> Mapping[Address, str]:
 
 
 def _distinct_names(
-	group: tuple[_KeyedStart, ...], declarations: Mapping[Address, Declaration]
+	group: tuple[_KeyedStart, ...], declarations: Mapping[Address, tuple[Declaration, ...]]
 ) -> Mapping[Address, str]:
 	match group:
 		case (only,):
@@ -64,10 +65,12 @@ def _distinct_names(
 
 
 def _qualified(
-	group: tuple[_KeyedStart, ...], declarations: Mapping[Address, Declaration]
+	group: tuple[_KeyedStart, ...], declarations: Mapping[Address, tuple[Declaration, ...]]
 ) -> Mapping[Address, str]:
 	paths = {
-		keyed.start: PurePosixPath(posixpath.normpath(declarations[keyed.start].unit)).parts
+		keyed.start: PurePosixPath(
+			posixpath.normpath(declarations[keyed.start][0].unit.source)
+		).parts
 		if keyed.start in declarations
 		else ()
 		for keyed in group
@@ -82,11 +85,20 @@ def _qualified(
 		None,
 	)
 	return {
-		keyed.start: f"{keyed.key}@{'/'.join(paths[keyed.start][-depth:])}"
+		keyed.start: f"{keyed.key}@{_printable('/'.join(paths[keyed.start][-depth:]))}"
 		if depth is not None
 		else f"{keyed.key}@{keyed.start:#x}"
 		for keyed in group
 	}
+
+
+def _printable(path: str) -> str:
+	r"""A path as UTF-8 can write it.
+
+	>>> _printable("lib\udce9/t.c")
+	'lib\\udce9/t.c'
+	"""
+	return path.encode(errors="backslashreplace").decode()
 
 
 def _key(keyed: _KeyedStart) -> str:

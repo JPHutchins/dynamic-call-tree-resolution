@@ -11,7 +11,7 @@ import subprocess
 from collections import Counter, deque
 from itertools import accumulate
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import pytest
 from elftools.common.exceptions import ELFError
@@ -34,12 +34,17 @@ from dynamic_call_tree_resolution import (
 	assignments,
 	load,
 )
+from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.loader import (
 	ArmRelocation,
 	I386Relocation,
 	X64Relocation,
 	defined_function_names,
 	line_locations,
+)
+from dynamic_call_tree_resolution.loader.definitions import (
+	Binding,
+	Declaration,
 )
 from dynamic_call_tree_resolution.loader.dwarf import every_die
 from dynamic_call_tree_resolution.model import (
@@ -54,7 +59,13 @@ from dynamic_call_tree_resolution.model import (
 from dynamic_call_tree_resolution.points_to import instruction_set_at, pointer_at, read_pointer
 from dynamic_call_tree_resolution.vsa import address_taken, linked_address_taken
 from tests.programs import span
-from tests.toolchains import FIXTURES, build_cortex_a15, build_cortex_m3, host_cc
+from tests.toolchains import (
+	FIXTURES,
+	build_cortex_a15,
+	build_cortex_m3,
+	cortex_m3_unit,
+	host_cc,
+)
 
 if TYPE_CHECKING:
 	from collections.abc import Callable, Mapping
@@ -402,6 +413,145 @@ def _object_location_image(directory: Path, second_location: str) -> Path:
 		directory / "image.elf",
 		f"-DSECOND_LOCATION={second_location}",
 	)
+
+
+_FOLDED_SOURCE: Final = """
+#include "harness.h"
+[[gnu::noinline]] void body(void) {
+	observe("body");
+}
+[[gnu::used]] static void kept(int value) {
+	body();
+	(void) value;
+	__asm__ volatile ("nop");
+}
+[[gnu::used]] static void folded(int value) {
+	body();
+	(void) value;
+	__asm__ volatile ("nop");
+}
+[[gnu::weak]] void replaceable(void) {
+	observe("weak");
+}
+int main(int argc, [[maybe_unused]] char * argv[argc + 1]) {
+	kept(argc);
+	folded(argc);
+	replaceable();
+	return 0;
+}
+"""
+
+
+def test_load_tells_who_defines_each_function(tmp_path: Path) -> None:
+	source = tmp_path / "unit.c"
+	source.write_text(_FOLDED_SOURCE)
+	program = load(build_cortex_m3((source,), tmp_path / "image.elf", "-g", "-O2", "-fstack-usage"))
+	(unit,) = (unit for unit in program.units if unit.source == str(source))
+	(kept,) = program.function_symbols["kept"]
+	(folded,) = program.function_symbols["folded"]
+	assert (
+		(Path(unit.directory).resolve(), unit.recorded),
+		{(symbol.binding, symbol.file) for symbol in (kept, folded)},
+		{
+			name: {(symbol.binding, symbol.file) for symbol in program.function_symbols[name]}
+			for name in ("replaceable", "body")
+		},
+		program.declarations[kept.start],
+		program.declarations.get(folded.start),
+		program.line_declarations[folded.start],
+	) == (
+		(Path.cwd().resolve(), True),
+		{(Binding.LOCAL, "unit.c")},
+		{"replaceable": {(Binding.WEAK, "")}, "body": {(Binding.GLOBAL, "")}},
+		(
+			Declaration(
+				unit=unit,
+				location=SourceLocation(file="unit.c", line=6, column=27),
+				name="kept",
+			),
+		),
+		None,
+		frozenset(
+			{Declaration(unit=unit, location=SourceLocation(file="unit.c", line=11, column=27))}
+		),
+	)
+
+
+@pytest.mark.parametrize(("start", "dropped"), [(0x100, {"unused"}), (0, set[str]())])
+def test_a_function_at_address_0_does_not_count_as_dropped(
+	tmp_path: Path, start: int, dropped: set[str]
+) -> None:
+	(tmp_path / "unit.c").write_text("void used(void) {}\nvoid unused(void) {}\n")
+	subprocess.run(
+		[
+			*cortex_m3_unit("-g", "-ffunction-sections"),
+			"unit.c",
+			"-o",
+			"unit.o",
+		],
+		cwd=tmp_path,
+		check=True,
+	)
+	subprocess.run(
+		["arm-none-eabi-ld", "--gc-sections", "-e", "used", f"-Ttext={start}", "unit.o"],
+		cwd=tmp_path,
+		check=True,
+	)
+	program = load(tmp_path / "a.out")
+	assert {declaration.name for declaration in program.dropped} == dropped
+
+
+_METHOD_SOURCE: Final = """
+void observe(char const *);
+struct Thing {
+void run();
+	void go();
+};
+void Thing::run() {
+	observe("run");
+}
+void Thing::go() {
+	observe("go");
+}
+int main(int, char **) {
+	Thing thing;
+	thing.run();
+	thing.go();
+	return 0;
+}
+"""
+
+
+def test_load_completes_a_methods_place_from_its_class(tmp_path: Path) -> None:
+	source = tmp_path / "unit.cc"
+	source.write_text(_METHOD_SOURCE)
+	image = tmp_path / "image.elf"
+	subprocess.run(
+		["g++", "-g", "-O0", "-c", str(source), "-o", str(image.with_suffix(".o"))], check=True
+	)
+	subprocess.run(
+		[
+			"g++",
+			"-no-pie",
+			"-Wl,--unresolved-symbols=ignore-all",
+			str(image.with_suffix(".o")),
+			"-o",
+			str(image),
+		],
+		check=True,
+	)
+	program = load(image)
+	assert {
+		declaration.location
+		for declaration in flatmap(
+			program.declarations.__getitem__,
+			program.symbol_addresses["_ZN5Thing3runEv"]
+			| program.symbol_addresses["_ZN5Thing2goEv"],
+		)
+	} == {
+		SourceLocation(file="unit.cc", line=7, column=6),
+		SourceLocation(file="unit.cc", line=10, column=6),
+	}
 
 
 def test_load_rejects_relocatable_objects(fixture_elfs: dict[str, Path]) -> None:
