@@ -8,21 +8,24 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Final
 
-from salix import Struct
+from salix import Struct, replace
 
 from dynamic_call_tree_resolution.composition import merged, unanimous
-from dynamic_call_tree_resolution.gcc_dumps.units import Record, anonymous_name
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import Ambiguous, Record, anonymous_name
 from dynamic_call_tree_resolution.model import ArrayMember, EmbeddedStructMember
 
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction, Statement
-	from dynamic_call_tree_resolution.gcc_dumps.units import UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.typedefs import NamedRecord
 	from dynamic_call_tree_resolution.model import StructureLayout
 
 _TEMPORARY: Final = re.compile(r"^_\d+$")
 NAMED_SSA: Final = re.compile(r"^([A-Za-z_][\w.$]*)_\d+(\(D\))?$")
+_C_NAME: Final = re.compile(r"^(?!_\d+$)[A-Za-z_][\w$]*$")
+"""A name of the source: GCC's own temporaries have a dot, or a number alone."""
 _IDENTIFIER: Final = re.compile(r"^[A-Za-z_][\w.$]*$")
 CALL: Final = re.compile(r"^(?:.+? = )?(\S+) \((.*)\)$")
 ASSIGNMENT: Final = re.compile(r"^(.+?) = (.+)$")
@@ -36,6 +39,8 @@ _ANONYMOUS_MEMBER: Final = re.compile(r"^(.+?)(?:(->)|\.)(D\.\d+)$")
 _MEMBER: Final = re.compile(r"^(.*?)(?:(->)|\.)([A-Za-z_]\w*)$")
 _QUALIFIER: Final = re.compile(r"\b(?:const|volatile|static)\b ?")
 CV_QUALIFIER: Final = re.compile(r"\b(?:const|volatile)\b ?")
+EXPRESSION: Final = "<expression>"
+"""What stands for an array that has no name."""
 _ARITHMETIC: Final = re.compile(
 	r"^(?:(?:signed|unsigned|char|short|int|long|_Bool|float|double)\b ?)+$"
 )
@@ -61,11 +66,19 @@ class Member(Struct):
 
 
 def function_scope(types: UnitTypes, function: DumpFunction) -> Scope:
-	return Scope(
+	undefined = Scope(
 		types=types,
 		function=function,
-		definitions=merged(map(_definition, function.statements)),
+		definitions={},
 		locals=frozenset(function.declarations.keys() | function.parameters.keys()),
+	)
+	return replace(
+		undefined,
+		definitions={
+			name: value
+			for name, value in merged(map(_definition, function.statements)).items()
+			if not hides_variable(undefined, name)
+		},
 	)
 
 
@@ -78,7 +91,7 @@ def _definition(statement: Statement) -> dict[str, str]:
 	)
 
 
-def member_record(scope: Scope, member: Member) -> Record | None:
+def member_record(scope: Scope, member: Member) -> NamedRecord | None:
 	"""The record a member is accessed in."""
 	anonymous = _ANONYMOUS_MEMBER.match(member.base)
 	if anonymous is not None:
@@ -87,16 +100,53 @@ def member_record(scope: Scope, member: Member) -> Record | None:
 	return unanimous(_base_records(scope, member.base, member.arrow), None)
 
 
-def record_layout(scope: Scope, record: Record | None) -> StructureLayout | None:
-	return scope.types.layouts.get(record.key) if record is not None else None
+def record_layout(scope: Scope, record: NamedRecord | None) -> StructureLayout | None:
+	return scope.types.layouts.get(record.key) if isinstance(record, Record) else None
 
 
 def possible_types(scope: Scope, token: str) -> frozenset[str | None]:
-	"""The types a name may have: as a local or SSA name or a parameter, else a file-scope variable.
+	"""The types a name may have: as a local or SSA name or a parameter, and as a file-scope variable.
 
 	Inlined scopes may declare a name again, and an SSA name may be a version of any of them that is
 	no structure, union or array. Declarations that differ only in qualifiers give one type.
 	"""
+	declared = local_types(scope, token)
+	return (
+		_distinct((scope.types.variables[token], *declared))
+		if hides_variable(scope, token)
+		else declared
+	)
+
+
+def hides_variable(scope: Scope, name: str) -> bool:
+	"""Whether a name may be the function's own or a file-scope variable's: GCC prints both alike.
+
+	A file-scope ``api_1`` prints as the first version of a local ``api`` does.
+	"""
+	return name in scope.types.variables and (name in scope.locals or is_ssa(scope, name))
+
+
+def is_version(scope: Scope, name: str) -> bool:
+	"""Whether a name can only be an SSA name, which no memory holds."""
+	return is_ssa(scope, name) and not hides_variable(scope, name)
+
+
+def is_certain(scope: Scope, name: str) -> bool:
+	"""Whether a variable's name stands for one variable: inlining brings scopes together."""
+	return not hides_variable(scope, name) and (
+		not is_static(scope, name)
+		or (
+			name not in scope.function.parameters
+			and all(
+				declared.startswith("static ")
+				for declared in scope.function.declarations.get(name, ())
+			)
+		)
+	)
+
+
+def local_types(scope: Scope, token: str) -> frozenset[str | None]:
+	"""The types a name may have by what the function declares, else as a file-scope variable."""
 	if token == "<retval>":
 		return frozenset((scope.function.result,))
 	named = NAMED_SSA.match(token)
@@ -109,9 +159,14 @@ def possible_types(scope: Scope, token: str) -> frozenset[str | None]:
 	)
 	if not declared:
 		return frozenset((scope.types.variables.get(base),))
-	if len(frozenset(map(_unqualified, candidates))) == 1:
-		return frozenset(candidates[-1:])
-	return frozenset(candidates)
+	return _distinct(candidates)
+
+
+def _distinct(candidates: tuple[str | None, ...]) -> frozenset[str | None]:
+	unqualified = frozenset(
+		_unqualified(candidate) if candidate is not None else None for candidate in candidates
+	)
+	return frozenset(candidates[-1:] if len(unqualified) == 1 else candidates)
 
 
 def pointer_types(scope: Scope, token: str) -> frozenset[str | None]:
@@ -141,7 +196,7 @@ def _aggregate(scope: Scope, type_text: str) -> bool:
 	text = _unqualified(type_text)
 	return text.endswith("]") or (
 		"*" not in text
-		and (text.startswith(("struct ", "union ")) or type_record(scope, text) is not None)
+		and (text.startswith(("struct ", "union ")) or isinstance(type_record(scope, text), Record))
 	)
 
 
@@ -162,30 +217,56 @@ def _unqualified(type_text: str) -> str:
 	return CV_QUALIFIER.sub("", type_text).strip()
 
 
-def type_record(scope: Scope, type_text: str | None) -> Record | None:
-	"""The record a type names, through a pointer, an array or a typedef."""
+def type_record(scope: Scope, type_text: str | None) -> NamedRecord | None:
+	"""The record a type names, through a pointer, an array or a typedef.
+
+	GCC prints a typedef of an unnamed ``struct`` as ``struct ops`` too.
+	"""
 	if type_text is None:
 		return None
 	text = _DECLARATOR_SUFFIX.sub("", _QUALIFIER.sub("", type_text).strip())
 	tagged = text.startswith(("struct ", "union "))
-	typedef = scope.types.typedefs.get(text.split(" ", 1)[1] if tagged else text)
-	tag = Record(name=text, key=text) if tagged else None
+	name = text.split(" ", 1)[1] if tagged else text
+	typedef = scope.types.typedefs.get(name)
+	tag = key_record(scope, text) if tagged else None
+	if not scope.types.ambiguous.isdisjoint(
+		(text, name, *((typedef.key,) if typedef is not None else ()))
+	):
+		return Ambiguous()
 	if typedef is None or tag is None:
 		return typedef or tag
-	return typedef if typedef.name == tag.name or tag.key not in scope.types.layouts else None
+	return typedef if typedef.key == text or text not in scope.types.layouts else Ambiguous()
 
 
 def is_variable(scope: Scope, text: str) -> bool:
-	return (
-		_IDENTIFIER.match(text) is not None
-		and not is_ssa(scope, text)
-		and text not in scope.function.parameters
+	return _IDENTIFIER.match(text) is not None and (
+		hides_variable(scope, text)
+		or is_static(scope, text)
+		or (not is_ssa(scope, text) and text not in scope.function.parameters)
 	)
 
 
-def variable_symbol(scope: Scope, variable: str) -> str:
-	"""A variable's symbol: a function-scope static's is numbered, ``hook.0``."""
-	return scope.types.statics.get(variable, variable) if is_static(scope, variable) else variable
+def names_variable(scope: Scope, text: str) -> bool:
+	"""Whether a statement may name a variable: untyped debug information leaves some of them out."""
+	return is_variable(scope, text) if scope.types.typed else _C_NAME.match(text) is not None
+
+
+def variable_symbol(scope: Scope, variable: str) -> str | None:
+	"""A variable's symbol: a function-scope static's is numbered, ``hook.0``, or not known."""
+	return (
+		scope.types.statics.get(variable)
+		if is_static(scope, variable)
+		else file_scope_symbol(scope, variable)
+	)
+
+
+def file_scope_symbol(scope: Scope, variable: str) -> str:
+	return scope.types.symbols.get(variable, variable)
+
+
+def function_symbol(scope: Scope, name: str) -> str | None:
+	"""The symbol of the one function a name stands for, else None."""
+	return unanimous(scope.types.functions.get(name, ()), None)
 
 
 def is_ssa(scope: Scope, token: str) -> bool:
@@ -234,7 +315,7 @@ def array_name(expression: str) -> str | None:
 	array = indexed_array(expression)
 	if array is None:
 		return None
-	return array if _IDENTIFIER.match(array) else "<expression>"
+	return array if _IDENTIFIER.match(array) else EXPRESSION
 
 
 def indexed_array(expression: str) -> str | None:
@@ -271,7 +352,7 @@ def _balanced(text: str) -> bool:
 	return text.count("(") == text.count(")") and text.count("[") == text.count("]")
 
 
-def _base_records(scope: Scope, base: str, arrow: bool) -> frozenset[Record | None]:
+def _base_records(scope: Scope, base: str, arrow: bool) -> frozenset[NamedRecord | None]:
 	"""The record of what a member is taken from, for each type a name may have."""
 	memory = _MEMORY.match(base)
 	element = _ELEMENT.match(base)
@@ -299,7 +380,7 @@ def _accessed(access: str | None, cast: str) -> str:
 	return access if access is not None else cast
 
 
-def _array_record(scope: Scope, array: str) -> Record | None:
+def _array_record(scope: Scope, array: str) -> NamedRecord | None:
 	"""The record of an array's elements: of a ``MEM``, a member, an element, or a declared name."""
 	array_memory = _ARRAY_MEMORY.match(array)
 	member = split_member(array)
@@ -322,7 +403,7 @@ def _array_record(scope: Scope, array: str) -> Record | None:
 	)
 
 
-def _element_record(scope: Scope, array: Member) -> Record | None:
+def _element_record(scope: Scope, array: Member) -> NamedRecord | None:
 	"""The record of an element of an array member."""
 	layout = record_layout(scope, member_record(scope, array))
 	match tuple(
@@ -338,7 +419,7 @@ def _element_record(scope: Scope, array: Member) -> Record | None:
 			return None
 
 
-def _nested_record(scope: Scope, nested: Member | None) -> Record | None:
+def _nested_record(scope: Scope, nested: Member | None) -> NamedRecord | None:
 	outer = member_record(scope, nested) if nested is not None else None
 	layout = record_layout(scope, outer)
 	extent = (
@@ -348,7 +429,7 @@ def _nested_record(scope: Scope, nested: Member | None) -> Record | None:
 	return key_record(scope, key) if key is not None else None
 
 
-def _anonymous(scope: Scope, outer: Record | None, member: str) -> Record | None:
+def _anonymous(scope: Scope, outer: NamedRecord | None, member: str) -> NamedRecord | None:
 	"""The anonymous structure or union a member belongs to, inside the outer record."""
 	layout = record_layout(scope, outer)
 	inside = tuple(
@@ -365,7 +446,7 @@ def _anonymous(scope: Scope, outer: Record | None, member: str) -> Record | None
 	)
 	match (inside or anywhere)[:2]:
 		case (key,):
-			return Record(name=anonymous_name(key), key=key)
+			return key_record(scope, key)
 		case _:
 			return None
 
@@ -375,6 +456,10 @@ def _has_member(scope: Scope, key: str, member: str) -> bool:
 	return layout is not None and member in layout.extents
 
 
-def key_record(scope: Scope, key: str) -> Record:
+def key_record(scope: Scope, key: str) -> NamedRecord:
 	"""A layout key as a record: a typedef's key names the typedef's record."""
-	return scope.types.typedefs.get(key) or Record(name=anonymous_name(key), key=key)
+	return (
+		Ambiguous()
+		if key in scope.types.ambiguous
+		else scope.types.typedefs.get(key) or Record(name=anonymous_name(key), key=key)
+	)

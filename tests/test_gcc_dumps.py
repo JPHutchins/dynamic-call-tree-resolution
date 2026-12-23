@@ -6,10 +6,8 @@ and what every store writes (#341)."""
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 from importlib import import_module
@@ -18,12 +16,13 @@ from typing import Final
 
 import msgspec
 import pytest
-from salix import Struct
+from elftools.elf.elffile import ELFFile
 
 from dynamic_call_tree_resolution.cli import descriptors
 from dynamic_call_tree_resolution.descriptors import load_descriptors, parse_descriptors
 from dynamic_call_tree_resolution.gcc_dumps import DUMP_FLAG, DumpDescriptors, dump_descriptors
 from dynamic_call_tree_resolution.gcc_dumps.dump import dump_functions
+from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes, unit_types
 from dynamic_call_tree_resolution.gcc_dumps.records import (
 	Gap,
 	Located,
@@ -32,15 +31,18 @@ from dynamic_call_tree_resolution.gcc_dumps.records import (
 	record_line,
 	unit_records,
 )
+from dynamic_call_tree_resolution.gcc_dumps.symbols import numbered_symbols
 from dynamic_call_tree_resolution.gcc_dumps.taken import taken_line, unit_taken
-from dynamic_call_tree_resolution.gcc_dumps.units import Record, UnitTypes, unit_types
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import Record
 from dynamic_call_tree_resolution.gcc_dumps.writes import EVERY_STORE, unit_writes, write_line
+from dynamic_call_tree_resolution.loader.sections import elf_symbol_table
 from dynamic_call_tree_resolution.model import (
 	EmbeddedStructMember,
 	FunctionPointerMember,
 	MemberExtent,
 	StructureLayout,
 )
+from tests.dumped_builds import build_units, dumped_build
 from tests.toolchains import FIXTURES, cortex_m3_unit, host_cc
 
 REPOSITORY_ROOT: Final = FIXTURES.parent.parent
@@ -154,55 +156,8 @@ _TAKEN_RECORDS: Final = (
 arithmetic: ``&config`` and ``&local`` are records, and ``&expected`` is a local."""
 
 
-class _Compile(Struct):
-	"""One unit's compile, as compile_commands.json records it."""
-
-	source: Path
-	output: str
-	command: tuple[str, ...]
-
-
-def _build(directory: Path, sources: tuple[Path, ...], *flags: str) -> Path:
-	"""A build directory: each source's object, its alias dump beside it, compile_commands.json."""
-	(directory / "CMakeFiles" / "app.dir").mkdir(parents=True, exist_ok=True)
-	compiles = tuple(
-		_Compile(
-			source=source,
-			output=f"CMakeFiles/app.dir/{source.name}.obj",
-			command=cortex_m3_unit(
-				*flags, str(source), "-o", f"CMakeFiles/app.dir/{source.name}.obj"
-			),
-		)
-		for source in sources
-	)
-	for compile_ in compiles:
-		subprocess.run(compile_.command, cwd=directory, check=True, capture_output=True)
-	(directory / "compile_commands.json").write_text(
-		json.dumps(_compile_commands(directory, compiles))
-	)
-	return directory
-
-
-def _compile_commands(
-	directory: Path, compiles: tuple[_Compile, ...]
-) -> tuple[dict[str, str], ...]:
-	return tuple(
-		{
-			"directory": str(directory),
-			"command": shlex.join(compile_.command),
-			"file": str(compile_.source),
-			"output": compile_.output,
-		}
-		for compile_ in compiles
-	)
-
-
-def _dumped(directory: Path, *sources: Path) -> Path:
-	return _build(directory, sources or (FIXTURES / "gcc_dumps.c",), "-O2", "-g", DUMP_FLAG)
-
-
 def test_a_builds_dumps_give_the_records_the_plugin_writes(tmp_path: Path) -> None:
-	described = dump_descriptors(_dumped(tmp_path / "build"), REPOSITORY_ROOT)
+	described = dump_descriptors(dumped_build(tmp_path / "build"), REPOSITORY_ROOT)
 	assert (described.lines, described.gaps, described.units, described.dumps) == (
 		_PLUGIN_RECORDS,
 		(),
@@ -213,7 +168,7 @@ def test_a_builds_dumps_give_the_records_the_plugin_writes(tmp_path: Path) -> No
 
 def test_every_store_of_a_build_is_recorded_by_what_it_writes(tmp_path: Path) -> None:
 	assert dump_descriptors(
-		_dumped(tmp_path / "build", FIXTURES / "gcc_dump_writes.c"), REPOSITORY_ROOT
+		dumped_build(tmp_path / "build", FIXTURES / "gcc_dump_writes.c"), REPOSITORY_ROOT
 	).writes == (*_WRITE_RECORDS, *_TAKEN_RECORDS, EVERY_STORE)
 
 
@@ -231,19 +186,19 @@ def test_a_unit_without_a_function_has_no_dump_and_no_records(tmp_path: Path) ->
 	data = tmp_path / "data.c"
 	data.write_text("int data_only;\n")
 	described = dump_descriptors(
-		_dumped(tmp_path / "build", FIXTURES / "gcc_dumps.c", data), REPOSITORY_ROOT
+		dumped_build(tmp_path / "build", FIXTURES / "gcc_dumps.c", data), REPOSITORY_ROOT
 	)
 	assert (described.units, described.dumps, described.lines) == (2, 1, _PLUGIN_RECORDS)
 
 
 def test_a_unit_compiled_without_the_dump_flag_fails(tmp_path: Path) -> None:
-	build = _build(tmp_path / "build", (FIXTURES / "gcc_dumps.c",), "-O2", "-g")
+	build = build_units(tmp_path / "build", (FIXTURES / "gcc_dumps.c",), "-O2", "-g")
 	with pytest.raises(ValueError, match=f"1 of 1 C units were compiled without {DUMP_FLAG}"):
 		dump_descriptors(build, REPOSITORY_ROOT)
 
 
 def test_an_object_without_debug_information_fails(tmp_path: Path) -> None:
-	build = _build(tmp_path / "build", (FIXTURES / "gcc_dumps.c",), "-O2", DUMP_FLAG)
+	build = build_units(tmp_path / "build", (FIXTURES / "gcc_dumps.c",), "-O2", DUMP_FLAG)
 	with pytest.raises(ValueError, match="has no debug information: build with -g"):
 		dump_descriptors(build, REPOSITORY_ROOT)
 
@@ -253,7 +208,7 @@ def test_a_dump_older_than_its_source_fails_and_a_missing_source_is_not_checked(
 ) -> None:
 	source = tmp_path / "gcc_dumps.c"
 	source.write_text((FIXTURES / "gcc_dumps.c").read_text())
-	build = _dumped(tmp_path / "build", source)
+	build = dumped_build(tmp_path / "build", source)
 	(dump,) = build.glob("CMakeFiles/app.dir/*.alias")
 	os.utime(source, (dump.stat().st_mtime + 10, dump.stat().st_mtime + 10))
 	with pytest.raises(ValueError, match="1 alias dumps are older than their sources"):
@@ -263,7 +218,7 @@ def test_a_dump_older_than_its_source_fails_and_a_missing_source_is_not_checked(
 
 
 def test_a_function_compiled_without_optimization_has_no_dump_and_fails(tmp_path: Path) -> None:
-	build = _build(tmp_path / "build", (FIXTURES / "gcc_dumps.c",), "-O0", "-g", DUMP_FLAG)
+	build = build_units(tmp_path / "build", (FIXTURES / "gcc_dumps.c",), "-O0", "-g", DUMP_FLAG)
 	with pytest.raises(ValueError, match="functions have no alias dump, such as "):
 		dump_descriptors(build, REPOSITORY_ROOT)
 
@@ -271,7 +226,7 @@ def test_a_function_compiled_without_optimization_has_no_dump_and_fails(tmp_path
 def test_a_dump_of_functions_its_object_lacks_fails(tmp_path: Path) -> None:
 	data = tmp_path / "data.c"
 	data.write_text("int data_only;\n")
-	build = _dumped(tmp_path / "build")
+	build = dumped_build(tmp_path / "build")
 	subprocess.run(
 		cortex_m3_unit("-O2", "-g", str(data), "-o", "CMakeFiles/app.dir/gcc_dumps.c.obj"),
 		cwd=build,
@@ -282,7 +237,7 @@ def test_a_dump_of_functions_its_object_lacks_fails(tmp_path: Path) -> None:
 
 
 def test_two_dumps_of_one_object_fail(tmp_path: Path) -> None:
-	build = _dumped(tmp_path / "build")
+	build = dumped_build(tmp_path / "build")
 	(dump,) = build.glob("CMakeFiles/app.dir/*.alias")
 	shutil.copy(dump, dump.with_name("gcc_dumps.c.c.999t.alias"))
 	with pytest.raises(
@@ -292,20 +247,20 @@ def test_two_dumps_of_one_object_fail(tmp_path: Path) -> None:
 
 
 def test_a_moved_build_names_its_units_from_where_it_compiled(tmp_path: Path) -> None:
-	moved = _dumped(tmp_path / "build").rename(tmp_path / "moved")
+	moved = dumped_build(tmp_path / "build").rename(tmp_path / "moved")
 	assert dump_descriptors(moved, REPOSITORY_ROOT).lines == _PLUGIN_RECORDS
 
 
 def test_a_unit_the_build_never_compiled_is_not_checked(tmp_path: Path) -> None:
 	data = tmp_path / "data.c"
 	data.write_text("int data_only;\n")
-	build = _dumped(tmp_path / "build", FIXTURES / "gcc_dumps.c", data)
+	build = dumped_build(tmp_path / "build", FIXTURES / "gcc_dumps.c", data)
 	(build / "CMakeFiles" / "app.dir" / "data.c.obj").unlink()
 	described = dump_descriptors(build, REPOSITORY_ROOT)
 	assert (described.units, described.dumps, described.lines) == (2, 1, _PLUGIN_RECORDS)
 
 
-def test_function_scope_statics_that_share_a_name_keep_it_without_gccs_number(
+def test_function_scope_statics_that_share_a_name_are_not_told_apart(
 	tmp_path: Path,
 ) -> None:
 	source = tmp_path / "statics.c"
@@ -320,15 +275,12 @@ def test_function_scope_statics_that_share_a_name_keep_it_without_gccs_number(
 			for name in ("first", "second")
 		)
 	)
-	assert tuple(
-		line.split("\t", 6)[6]
-		for line in dump_descriptors(_dumped(tmp_path / "build", source), tmp_path).lines
-	) == (
-		"variable\thook",
-		"variable\thook",
-		"variable\thook\tparameter\tnext",
-		"variable\thook\tparameter\tnext",
+	described = dump_descriptors(dumped_build(tmp_path / "build", source), tmp_path)
+	assert tuple(line.split("\t", 6)[6] for line in described.lines) == (
+		"other\tint (*<Txxxx>) (int)",
+		"other\tint (*<Txxxx>) (int)",
 	)
+	assert tuple(gap.at.function for gap in described.gaps) == ("first", "second")
 
 
 def test_an_object_with_rela_relocations_names_its_types_through_them(tmp_path: Path) -> None:
@@ -336,17 +288,34 @@ def test_an_object_with_rela_relocations_names_its_types_through_them(tmp_path: 
 		host_cc("-c", "-O2", "-g", str(FIXTURES / "gcc_dumps.c"), "-o", str(tmp_path / "x.o")),
 		check=True,
 	)
-	types = unit_types(tmp_path / "x.o")
+	types = unit_types(tmp_path / "x.o", ())
 	assert (
-		{"put_char", "install"} <= types.functions,
+		{"put_char", "install"} <= types.functions.keys(),
 		{"struct api", "struct driver"} <= types.layouts.keys(),
 	) == (True, True)
+
+
+def test_a_thread_local_static_is_numbered_too(tmp_path: Path) -> None:
+	(tmp_path / "x.c").write_text(
+		"".join(
+			f"int {name}(int x) {{\n\tstatic {storage}int volatile state;\n"
+			"\tstate += x;\n\treturn state;\n}\n"
+			for name, storage in {"first": "", "second": "_Thread_local "}.items()
+		)
+	)
+	subprocess.run(
+		host_cc("-c", "-O2", str(tmp_path / "x.c"), "-o", str(tmp_path / "x.o")), check=True
+	)
+	with (tmp_path / "x.o").open("rb") as stream:
+		assert tuple(
+			named.name for named in numbered_symbols(elf_symbol_table(ELFFile(stream)))
+		) == ("state", "state")
 
 
 def test_the_command_writes_where_narrow_by_field_reads(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-	build = _dumped(tmp_path / "build", FIXTURES / "gcc_dump_writes.c")
+	build = dumped_build(tmp_path / "build", FIXTURES / "gcc_dump_writes.c")
 	(build / "zephyr").mkdir()
 	descriptors(build, root=REPOSITORY_ROOT)
 	written = load_descriptors(build / "zephyr" / "descriptors.txt")
@@ -372,10 +341,10 @@ def test_the_command_reports_each_store_it_cannot_place_and_writes_nothing(
 	monkeypatch.setattr(
 		import_module("dynamic_call_tree_resolution.cli.descriptors"), "dump_descriptors", _one_gap
 	)
-	with pytest.raises(ValueError, match="1 stores of a function have no record"):
+	with pytest.raises(ValueError, match="1 stores that may be of a function are into"):
 		descriptors(tmp_path, output=tmp_path / "out.txt")
 	assert (capsys.readouterr().err, (tmp_path / "out.txt").exists()) == (
-		"no record for a.c:3:4 in f: x_1(D)->fn = g\n",
+		"no known type or symbol for a.c:3:4 in f: x_1(D)->fn = g\n",
 		False,
 	)
 
@@ -390,13 +359,14 @@ def _one_gap(_build_directory: Path, _root: Path) -> DumpDescriptors:
 				statement="x_1(D)->fn = g",
 			),
 		),
+		uncovered=(),
 		units=1,
 		dumps=1,
 	)
 
 
 _NO_TYPES: Final = UnitTypes(
-	layouts={}, typedefs={}, variables={}, functions=frozenset({"g"}), statics={}
+	layouts={}, typedefs={}, variables={}, functions={"g": frozenset({"g"})}, symbols={}, statics={}
 )
 _ANONYMOUS_TYPES: Final = UnitTypes(
 	layouts={
@@ -429,7 +399,8 @@ _ANONYMOUS_TYPES: Final = UnitTypes(
 	},
 	typedefs={"outer_t": Record(name="struct outer", key="struct outer")},
 	variables={"counter": "int"},
-	functions=frozenset({"g"}),
+	functions={"g": frozenset({"g"})},
+	symbols={},
 	statics={},
 )
 
@@ -443,7 +414,8 @@ _TAGGED_TYPES: Final = UnitTypes(
 	layouts={"struct foo": _CALLBACK_LAYOUT, "struct bar": _CALLBACK_LAYOUT},
 	typedefs={"foo": Record(name="struct foo_impl", key="struct foo_impl")},
 	variables={},
-	functions=frozenset({"g"}),
+	functions={"g": frozenset({"g"})},
+	symbols={},
 	statics={},
 )
 """``struct foo`` is both a tag and a typedef of another record, which a dump prints alike."""
@@ -640,7 +612,8 @@ _WRITE_TYPES: Final = UnitTypes(
 	},
 	typedefs={},
 	variables={"counter": "int"},
-	functions=frozenset({"g"}),
+	functions={"g": frozenset({"g"})},
+	symbols={},
 	statics={},
 )
 

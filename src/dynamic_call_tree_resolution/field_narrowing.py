@@ -21,7 +21,7 @@ from dynamic_call_tree_resolution.descriptors import (
 	Parameter,
 	Variable,
 )
-from dynamic_call_tree_resolution.model import Field
+from dynamic_call_tree_resolution.model import ANONYMOUS, Field
 from dynamic_call_tree_resolution.points_to import field_slots, pointer_at
 from dynamic_call_tree_resolution.vsa.abi import normalized
 from dynamic_call_tree_resolution.vsa.links import function_covering
@@ -121,7 +121,8 @@ def field_targets(
 	"""Each field that holds only known functions, and at least one.
 
 	A field holds what its instances in the image are initialized to and what every store
-	into it stores. A store of anything but a function or a null leaves the field unknown.
+	into it stores. A store of anything but a function or a null leaves the field unknown, and
+	so does a member of its name that the image holds in a record whose name can't be matched.
 	"""
 	stored = _stored(stores)
 	slots = field_slots(program)
@@ -135,7 +136,21 @@ def field_targets(
 		)
 		for field in slots.keys() | stored.keys()
 	}
-	return {field: targets for field, targets in held.items() if targets}
+	unmatched = _unmatched_members(slots)
+	return {
+		field: targets
+		for field, targets in held.items()
+		if targets and field.member not in unmatched
+	}
+
+
+def _unmatched_members(fields: Iterable[Field]) -> frozenset[str]:
+	"""The members that the image holds in records without a tag, which stores and sites name otherwise."""
+	return frozenset(field.member for field in fields if not _has_tag(field.record))
+
+
+def _has_tag(record: str) -> bool:
+	return record.startswith(("struct ", "union ")) and ANONYMOUS not in record
 
 
 def _held(

@@ -20,6 +20,8 @@ _CALL_FLAGS: Final = re.compile(r";(?: \[[^\[\]]*\])*$")
 _LABEL: Final = re.compile(r"^<(?:bb \d+|L\d+)>")
 _STRING: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
 _PHI: Final = re.compile(r"^# (.+ = PHI <.*>)$")
+_DECLARATION_END: Final = re.compile(r"(?: = | __asm__ \().*", re.DOTALL)
+"""What follows a declaration's name: an initializer, or a label or register."""
 _LOGICAL_LINE: Final = re.compile(r'(?:[^"\n]|"(?:[^"\\]|\\.)*")+')
 """A line of a dump, or several where a string literal spans them, as an asm template can."""
 
@@ -43,8 +45,10 @@ class _Declared(Struct):
 class DumpFunction(Struct):
 	"""One function of a dump."""
 
+	name: str
+	"""Its name in C, which a call prints: a clone's has a suffix, a nested function's does not."""
 	symbol: str
-	"""Its assembler name."""
+	"""Its assembler name, which GCC prints after a ``*`` when a label gives it."""
 	result: str
 	"""Its return type, which ``<retval>`` has."""
 	parameters: Mapping[str, str]
@@ -65,7 +69,7 @@ def dump_functions(text: str) -> tuple[DumpFunction, ...]:
 	...     "  int _2;\n\n  <bb 2> :\n  [a.c:3:9] # DEBUG BEGIN_STMT\n"
 	...     "  [a.c:3:9] _2 = [a.c:3:9] g_1(D) (x_3(D));\n  [a.c:4:1] return _2;\n}\n"
 	... )  # doctest: +NORMALIZE_WHITESPACE
-	(DumpFunction(symbol='f', result='int', parameters={'g': 'int (*) (int)', 'x': 'int'},
+	(DumpFunction(name='f', symbol='f', result='int', parameters={'g': 'int (*) (int)', 'x': 'int'},
 	              declarations={'_2': ('int',)},
 	              statements=(Statement(file='a.c', line=3, column=9, body='_2 = g_1(D) (x_3(D))'),
 	                          Statement(file='a.c', line=4, column=1, body='return _2')),
@@ -92,7 +96,8 @@ def _function(name: str, symbol: str, text: str) -> DumpFunction:
 	)
 	signature = next(line for line in reversed(lines[:opening]) if line)
 	return DumpFunction(
-		symbol=symbol,
+		name=name,
+		symbol=symbol.removeprefix("*"),
 		result=signature[: signature.index(f"{name} (")].strip(),
 		parameters=_parameters(name, signature),
 		declarations=_grouped(map(_declaration, declared)),
@@ -176,8 +181,13 @@ def _declaration(text: str) -> _Declared:
 	_Declared(name='_char_out.0_1', type='int (*<T9f7>) (int)')
 	>>> _declaration("  struct api local[2][3];")
 	_Declared(name='local', type='struct api[2][3]')
+	>>> _declaration("  static int (*<T9f7>) (int) hook = [a.c:3:9] other;")
+	_Declared(name='hook', type='static int (*<T9f7>) (int)')
+	>>> _declaration("  register int (*<T9f7>) (int) fn __asm__ (*r3);")
+	_Declared(name='fn', type='int (*<T9f7>) (int)')
 	"""
-	type_text, _, declarator = text.strip().removesuffix(";").rpartition(" ")
+	declared = _DECLARATION_END.sub("", text.strip().removesuffix(";").removeprefix("register "))
+	type_text, _, declarator = declared.rpartition(" ")
 	name, bracket, bounds = declarator.partition("[")
 	return _Declared(name=name, type=f"{type_text}{bracket}{bounds}")
 
