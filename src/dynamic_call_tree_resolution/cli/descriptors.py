@@ -5,12 +5,17 @@
 
 import sys
 from pathlib import Path  # cyclopts evaluates Annotated[Path, ...] at runtime
-from typing import Annotated
+from typing import Annotated, assert_never
 
 from cyclopts import Parameter
 
 from dynamic_call_tree_resolution.cli.app import app
 from dynamic_call_tree_resolution.gcc_dumps import dump_descriptors
+from dynamic_call_tree_resolution.gcc_dumps.coverage import (
+	AssemblyTakesFunctions,
+	MissingObject,
+	Uncovered,
+)
 
 
 @app.command  # type: ignore[misc]
@@ -49,6 +54,8 @@ def descriptors(
 		ValueError: for a store of a function into a record the unit's types do not describe.
 	"""
 	described = dump_descriptors(build_directory, root.resolve())
+	for unit in described.uncovered:
+		print(_uncovered(unit), file=sys.stderr)
 	for gap in described.gaps:
 		print(
 			f"no record for {gap.at.file}:{gap.at.line}:{gap.at.column} in {gap.at.function}: "
@@ -69,3 +76,16 @@ def descriptors(
 		f"addresses taken from the alias dumps of {described.dumps} of {described.units} C units",
 		file=sys.stderr,
 	)
+
+
+def _uncovered(unit: Uncovered) -> str:
+	match unit:
+		case MissingObject():
+			return f"{unit.unit} has no object: what it stores is not recorded"
+		case AssemblyTakesFunctions():
+			return (
+				f"{unit.unit} is assembly that takes the address of {', '.join(unit.functions)}: "
+				"what it stores is not recorded"
+			)
+		case _ as unreachable:
+			assert_never(unreachable)

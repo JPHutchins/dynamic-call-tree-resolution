@@ -5,22 +5,35 @@
 
 from __future__ import annotations
 
+from functools import partial
 from itertools import chain, groupby
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
+from elftools.elf.sections import SymbolTableSection
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.gcc_dumps.names import table_symbols
-from dynamic_call_tree_resolution.loader.sections import elf_symbol_table
+from dynamic_call_tree_resolution.loader.relocations import reference_types
+from dynamic_call_tree_resolution.loader.sections import (
+	SHF_EXECINSTR,
+	elf_symbol_table,
+	mapping_markers,
+)
+from dynamic_call_tree_resolution.model import Machine
 
 if TYPE_CHECKING:
-	from collections.abc import Iterator
+	from collections.abc import Iterable, Iterator
 	from pathlib import Path
 
+	from elftools.elf.sections import Section
+
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction
-	from dynamic_call_tree_resolution.gcc_dumps.units import DumpedUnit
+	from dynamic_call_tree_resolution.gcc_dumps.units import AssemblyUnit, BuildUnits, DumpedUnit
+
+_LINK_TIME_CODE: Final = ".gnu.lto_"
 
 
 class ParsedUnit(Struct):
@@ -30,6 +43,22 @@ class ParsedUnit(Struct):
 	functions: tuple[DumpFunction, ...]
 	defined: tuple[frozenset[str], ...]
 	"""Each function as the names of its aliases; none for a unit the build never compiled."""
+
+
+class MissingObject(Struct):
+	"""A unit the build lists and has no object for."""
+
+	unit: str
+
+
+class AssemblyTakesFunctions(Struct):
+	"""An assembly unit whose code takes the addresses of C functions, which it may store."""
+
+	unit: str
+	functions: tuple[str, ...]
+
+
+type Uncovered = MissingObject | AssemblyTakesFunctions
 
 
 class _SymbolAddress(Struct, order=True):
@@ -65,6 +94,121 @@ def check_functions(units: tuple[ParsedUnit, ...]) -> None:
 			f"{len(stale)} dumped functions are not in their objects, such as {stale[0]}: the "
 			"dumps are stale, rebuild"
 		)
+
+
+def check_code(units: tuple[ParsedUnit, ...]) -> None:
+	"""Check that no unit without a dump has code.
+
+	Raises:
+		ValueError: when an object without a dump holds code, or what the link makes code of.
+	"""
+	undumped = tuple(
+		unit.dumped.unit
+		for unit in units
+		if unit.dumped.dump is None
+		and unit.dumped.object.exists()
+		and _has_code(unit.dumped.object)
+	)
+	if undumped:
+		raise ValueError(
+			f"{len(undumped)} units have code and no alias dump, such as {undumped[0]}: what they "
+			"store would be left out"
+		)
+
+
+def _has_code(object_path: Path) -> bool:
+	with object_path.open("rb") as stream:
+		elf = ELFFile(stream)
+		data = _data_sections(elf)
+		return any(
+			_is_code(section)
+			for index, section in enumerate(elf.iter_sections())
+			if index not in data or _object_bytes(elf, index) < section.header.sh_size
+		)
+
+
+def _object_bytes(elf: ELFFile, section: int) -> int:
+	"""The size of a section's variables, counting aliases once: assembly may give it no variable."""
+	return sum(
+		{
+			symbol["st_value"]: symbol["st_size"]
+			for symbol in table_symbols(elf_symbol_table(elf))
+			if symbol["st_info"]["type"] == "STT_OBJECT" and symbol["st_shndx"] == section
+		}.values()
+	)
+
+
+def _is_code(section: Section) -> bool:
+	return section.header.sh_size > 0 and (
+		_executable(section) or section.name.startswith(_LINK_TIME_CODE)
+	)
+
+
+def uncovered(units: BuildUnits, dumped: frozenset[str]) -> Iterator[Uncovered]:
+	"""The units that may store what no dump shows."""
+	return chain(
+		(MissingObject(unit.unit) for unit in units.c if not unit.object.exists()),
+		(MissingObject(unit.unit) for unit in units.assembly if not unit.object.exists()),
+		flatmap(partial(_taken_functions, dumped), units.assembly),
+	)
+
+
+def _taken_functions(
+	dumped: frozenset[str], unit: AssemblyUnit
+) -> tuple[AssemblyTakesFunctions, ...]:
+	functions = tuple(sorted(dumped & _taken_symbols(unit.object))) if unit.object.exists() else ()
+	return (AssemblyTakesFunctions(unit.unit, functions),) if functions else ()
+
+
+def _taken_symbols(object_path: Path) -> frozenset[str]:
+	"""The symbols of other units that an object's code refers to other than by a call."""
+	with object_path.open("rb") as stream:
+		elf = ELFFile(stream)
+		calls = reference_types(Machine(elf.header["e_machine"])).calls
+		data = _data_sections(elf)
+		return frozenset(
+			flatmap(
+				partial(_referred_symbols, elf, calls),
+				(
+					section
+					for section in elf.iter_sections()
+					if isinstance(section, RelocationSection)
+					and section["sh_info"] not in data
+					and _executable(elf.get_section(section["sh_info"]))
+				),
+			)
+		)
+
+
+def _data_sections(elf: ELFFile) -> frozenset[int]:
+	"""The sections whose mapping symbols mark only data, as a vector table's do."""
+	markers = mapping_markers(elf_symbol_table(elf))
+	return frozenset(marker.section for marker in markers) - frozenset(
+		marker.section for marker in markers if marker.kind != "d"
+	)
+
+
+def _executable(section: Section | None) -> bool:
+	return section is not None and bool(section.header.sh_flags & SHF_EXECINSTR)
+
+
+def _referred_symbols(
+	elf: ELFFile, calls: frozenset[int], section: RelocationSection
+) -> Iterable[str]:
+	symbols = elf.get_section(section["sh_link"])
+	return (
+		(
+			symbol.name
+			for symbol in (
+				symbols.get_symbol(relocation["r_info_sym"])
+				for relocation in section.iter_relocations()
+				if relocation["r_info_type"] not in calls
+			)
+			if symbol["st_shndx"] == "SHN_UNDEF"
+		)
+		if isinstance(symbols, SymbolTableSection)
+		else ()
+	)
 
 
 def _undumped(unit: ParsedUnit) -> Iterator[str]:

@@ -13,9 +13,11 @@ from salix import Struct
 from dynamic_call_tree_resolution.composition import Pipeline, flatmap
 from dynamic_call_tree_resolution.gcc_dumps.coverage import (
 	ParsedUnit,
+	check_code,
 	check_functions,
 	defined_functions,
 	dumped_names,
+	uncovered,
 )
 from dynamic_call_tree_resolution.gcc_dumps.dump import dump_functions
 from dynamic_call_tree_resolution.gcc_dumps.names import unit_types
@@ -28,7 +30,7 @@ from dynamic_call_tree_resolution.gcc_dumps.records import (
 )
 from dynamic_call_tree_resolution.gcc_dumps.taken import taken_line, unit_taken
 from dynamic_call_tree_resolution.gcc_dumps.units import DUMP_FLAG as DUMP_FLAG
-from dynamic_call_tree_resolution.gcc_dumps.units import dumped_units
+from dynamic_call_tree_resolution.gcc_dumps.units import build_units
 from dynamic_call_tree_resolution.gcc_dumps.writes import EVERY_STORE, unit_writes, write_line
 
 if TYPE_CHECKING:
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 	from pathlib import Path
 
 	from dynamic_call_tree_resolution.descriptors import WriteTarget
+	from dynamic_call_tree_resolution.gcc_dumps.coverage import Uncovered
 	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
 	from dynamic_call_tree_resolution.gcc_dumps.records import DumpRecord
 	from dynamic_call_tree_resolution.gcc_dumps.writes import WriteOrPass
@@ -51,6 +54,7 @@ class DumpDescriptors(Struct):
 	variables whose address is taken, each sorted, then the line that marks the file as recording
 	every store: a file cut short lacks it."""
 	gaps: tuple[Gap, ...]
+	uncovered: tuple[Uncovered, ...]
 	units: int
 	"""The build's C units."""
 	dumps: int
@@ -66,6 +70,7 @@ class _TypedUnit(Struct):
 
 def dump_descriptors(build_directory: Path, root: Path) -> DumpDescriptors:
 	"""A build's descriptor records, from every unit's alias dump and object."""
+	built = build_units(build_directory)
 	units = tuple(
 		ParsedUnit(
 			dumped=unit,
@@ -76,9 +81,10 @@ def dump_descriptors(build_directory: Path, root: Path) -> DumpDescriptors:
 				else ()
 			),
 		)
-		for unit in dumped_units(build_directory)
+		for unit in built.c
 	)
 	check_functions(units)
+	check_code(units)
 	dumped = Pipeline(units).then(partial(flatmap, dumped_names)).then(frozenset).value
 	typed = tuple(
 		_TypedUnit(parsed=unit, types=unit_types(unit.dumped.object))
@@ -104,6 +110,7 @@ def dump_descriptors(build_directory: Path, root: Path) -> DumpDescriptors:
 			*sorted({taken_line(target) for target in flatmap(_typed_taken, typed)}),
 			EVERY_STORE,
 		),
+		uncovered=tuple(uncovered(built, dumped)),
 		gaps=tuple(record for record in records if isinstance(record, Gap)),
 	)
 

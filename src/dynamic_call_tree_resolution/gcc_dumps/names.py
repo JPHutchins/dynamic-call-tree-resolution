@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from enum import IntEnum
 from itertools import groupby
 from typing import TYPE_CHECKING, Final
 
@@ -13,7 +14,7 @@ from elftools.elf.elffile import ELFFile
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import flatmap, merged
-from dynamic_call_tree_resolution.loader.dwarf import die_name, every_die
+from dynamic_call_tree_resolution.loader.dwarf import die_name, every_die, int_value
 from dynamic_call_tree_resolution.loader.layouts import (
 	die_type,
 	layout_name,
@@ -28,11 +29,24 @@ if TYPE_CHECKING:
 	from pathlib import Path
 
 	from elftools.dwarf.die import DIE
+	from elftools.dwarf.dwarfinfo import DWARFInfo
 	from elftools.elf.sections import Symbol, SymbolTableSection
 
 	from dynamic_call_tree_resolution.model import StructureLayout
 
 _NUMBERED: Final = re.compile(r"^([A-Za-z_]\w*)\.\d+$")
+_SPLIT: Final = frozenset({"DW_AT_dwo_name", "DW_AT_GNU_dwo_name"})
+
+
+class _CLanguage(IntEnum):
+	"""The DWARF language codes of C."""
+
+	DW_LANG_C89 = 0x01
+	DW_LANG_C = 0x02
+	DW_LANG_C99 = 0x0C
+	DW_LANG_C11 = 0x1D
+	DW_LANG_C17 = 0x2C
+	DW_LANG_C23 = 0x3E
 
 
 class Record(Struct):
@@ -66,7 +80,8 @@ def unit_types(object_path: Path) -> UnitTypes:
 	"""What one unit's object says about the types its dump names.
 
 	Raises:
-		ValueError: when the object has no debug information to name its types.
+		ValueError: when the object has no debug information to name its types, holds only a
+			skeleton of it, or was compiled from another language than C.
 	"""
 	with object_path.open("rb") as stream:
 		elf = ELFFile(stream)
@@ -75,6 +90,7 @@ def unit_types(object_path: Path) -> UnitTypes:
 		dwarf = elf.get_dwarf_info(
 			relocate_dwarf_sections=elf.get_section_by_name(".rela.debug_info") is not None
 		)
+		_check_language(object_path, dwarf)
 		dies = tuple(every_die(dwarf))
 		return UnitTypes(
 			layouts=structure_layouts(dwarf),
@@ -95,6 +111,21 @@ def unit_types(object_path: Path) -> UnitTypes:
 			),
 			statics=_statics(elf_symbol_table(elf)),
 		)
+
+
+def _check_language(object_path: Path, dwarf: DWARFInfo) -> None:
+	units = tuple(unit.get_top_DIE() for unit in dwarf.iter_CUs())
+	if not units:
+		raise ValueError(f"{object_path} has no debug information: build with -g")
+	if any(
+		unit.tag == "DW_TAG_skeleton_unit" or not _SPLIT.isdisjoint(unit.attributes)
+		for unit in units
+	):
+		raise ValueError(
+			f"{object_path} has its debug information in another file: build without -gsplit-dwarf"
+		)
+	if any(int_value(unit.attributes["DW_AT_language"]) not in _CLanguage for unit in units):
+		raise ValueError(f"{object_path} was not compiled from C, the only language dctr reads")
 
 
 def _statics(symtab: SymbolTableSection | None) -> Mapping[str, str]:
