@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Final, assert_never
 
 from salix import Struct
@@ -31,10 +32,13 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	CALL,
 	CV_QUALIFIER,
 	function_scope,
+	hides_variable,
 	indexed_array,
 	is_ssa,
 	is_variable,
+	is_version,
 	key_record,
+	local_types,
 	member_record,
 	named_member,
 	pointer_types,
@@ -45,6 +49,7 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	variable_symbol,
 )
 from dynamic_call_tree_resolution.gcc_dumps.records import Located, located, location_fields
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import Ambiguous, Record
 from dynamic_call_tree_resolution.model import Field
 
 if TYPE_CHECKING:
@@ -54,7 +59,8 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.descriptors import WriteTarget
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction
 	from dynamic_call_tree_resolution.gcc_dumps.expressions import Member, Scope
-	from dynamic_call_tree_resolution.gcc_dumps.names import Record, UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.typedefs import NamedRecord
 
 EVERY_STORE: Final = "writes\tcomplete"
 INDIRECT: Final = "<indirect>"
@@ -214,7 +220,7 @@ def _writes(
 
 
 def _stored(scope: Scope, at: Located, target: str) -> tuple[WriteRecord, ...]:
-	return () if is_ssa(scope, target) else (WriteRecord(at=at, target=written(scope, target)),)
+	return () if is_version(scope, target) else (WriteRecord(at=at, target=written(scope, target)),)
 
 
 def _called(
@@ -276,7 +282,7 @@ def _assembly(scope: Scope, at: Located, assembly: re.Match[str] | None) -> tupl
 		*(
 			WriteRecord(at=at, target=written(scope, operand.group(2)))
 			for operand in outputs
-			if operand is not None and not is_ssa(scope, operand.group(2))
+			if operand is not None and not is_version(scope, operand.group(2))
 		),
 		*(
 			PassRecord(
@@ -295,10 +301,15 @@ def _assembly(scope: Scope, at: Located, assembly: re.Match[str] | None) -> tupl
 
 def _field(scope: Scope, member: Member) -> WriteTarget:
 	"""A member's field, or, where the types can't name its record, what it is a member of."""
-	record = member_record(scope, member)
-	if record is not None:
-		return Field(record=record.name, member=member.member)
-	return _pointed(scope, member.base) if member.arrow else written(scope, member.base)
+	match member_record(scope, member):
+		case Record(name=name):
+			return Field(record=name, member=member.member)
+		case Ambiguous():
+			return Unknown()
+		case None:
+			return _pointed(scope, member.base) if member.arrow else written(scope, member.base)
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
 def _memory(scope: Scope, access: _Access) -> WriteTarget:
@@ -316,7 +327,7 @@ def _memory(scope: Scope, access: _Access) -> WriteTarget:
 		return pointed
 	if cast is not None:
 		return _at_offset(scope, cast, _Span(offset=_signed(access.offset), width=width))
-	return EveryMember(record=accessed.name) if accessed is not None else Unnamed()
+	return _pointed_record(accessed)
 
 
 def pointed_member(
@@ -365,11 +376,13 @@ def _signed(offset: int) -> int:
 	return offset - _WRAP if offset >= _WRAP // 2 else offset
 
 
-def _at_offset(scope: Scope, record: Record, span: _Span) -> WriteTarget:
+def _at_offset(scope: Scope, record: NamedRecord, span: _Span) -> WriteTarget:
 	"""The innermost named member the bytes lie in, else every member; anything outside the record.
 
 	A pointer offset before or past its record, as ``CONTAINER_OF`` makes, names no member of it.
 	"""
+	if isinstance(record, Ambiguous):
+		return Unknown()
 	layout = record_layout(scope, record)
 	if layout is None or layout.size == 0:
 		return EveryMember(record=record.name)
@@ -437,11 +450,19 @@ def _pointed(scope: Scope, pointer: str) -> WriteTarget:
 	)
 
 
-def _pointed_record(record: Record | None) -> WriteTarget:
-	return EveryMember(record=record.name) if record is not None else Unnamed()
+def _pointed_record(record: NamedRecord | None) -> WriteTarget:
+	match record:
+		case Record(name=name):
+			return EveryMember(record=name)
+		case Ambiguous():
+			return Unknown()
+		case None:
+			return Unnamed()
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
-def pointee(scope: Scope, declared: str | None) -> Record | None:
+def pointee(scope: Scope, declared: str | None) -> NamedRecord | None:
 	"""The record a pointer type points to: none for a pointer to a pointer, which writes no member."""
 	return (
 		type_record(scope, declared) if declared is not None and declared.count("*") == 1 else None
@@ -453,7 +474,11 @@ def _object(scope: Scope, name: str) -> WriteTarget:
 	if name not in scope.function.parameters and name not in scope.function.declarations:
 		return Variable(symbol=name)
 	return unanimous(
-		(_held(scope, name, declared) for declared in possible_types(scope, name)), Unknown()
+		chain(
+			(_held(scope, name, declared) for declared in local_types(scope, name)),
+			(Variable(symbol=name),) if hides_variable(scope, name) else (),
+		),
+		Unknown(),
 	)
 
 
@@ -461,8 +486,9 @@ def _held(scope: Scope, name: str, declared: str | None) -> WriteTarget:
 	"""What a store to a local, parameter or function-scope static of a type writes."""
 	if declared is not None and declared.startswith("static "):
 		return Variable(symbol=variable_symbol(scope, name))
-	record = type_record(scope, declared) if declared is not None and "*" not in declared else None
-	return EveryMember(record=record.name) if record is not None else Unnamed()
+	return _pointed_record(
+		type_record(scope, declared) if declared is not None and "*" not in declared else None
+	)
 
 
 def _pointer(scope: Scope, argument: str) -> bool:

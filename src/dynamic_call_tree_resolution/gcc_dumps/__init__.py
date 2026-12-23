@@ -20,7 +20,7 @@ from dynamic_call_tree_resolution.gcc_dumps.coverage import (
 	uncovered,
 )
 from dynamic_call_tree_resolution.gcc_dumps.dump import dump_functions
-from dynamic_call_tree_resolution.gcc_dumps.names import unit_types
+from dynamic_call_tree_resolution.gcc_dumps.names import unit_types, with_shared_names
 from dynamic_call_tree_resolution.gcc_dumps.records import (
 	Gap,
 	SiteRecord,
@@ -31,6 +31,7 @@ from dynamic_call_tree_resolution.gcc_dumps.records import (
 from dynamic_call_tree_resolution.gcc_dumps.taken import taken_line, unit_taken
 from dynamic_call_tree_resolution.gcc_dumps.units import DUMP_FLAG as DUMP_FLAG
 from dynamic_call_tree_resolution.gcc_dumps.units import build_units
+from dynamic_call_tree_resolution.gcc_dumps.unnamed import shared_records
 from dynamic_call_tree_resolution.gcc_dumps.writes import EVERY_STORE, unit_writes, write_line
 
 if TYPE_CHECKING:
@@ -86,10 +87,15 @@ def dump_descriptors(build_directory: Path, root: Path) -> DumpDescriptors:
 	check_functions(units)
 	check_code(units)
 	dumped = Pipeline(units).then(partial(flatmap, dumped_names)).then(frozenset).value
-	typed = tuple(
+	described = tuple(
 		_TypedUnit(parsed=unit, types=unit_types(unit.dumped.object))
 		for unit in units
 		if unit.dumped.dump is not None
+	)
+	names = shared_records(unit.types.unnamed for unit in described)
+	typed = tuple(
+		_TypedUnit(parsed=unit.parsed, types=with_shared_names(unit.types, names))
+		for unit in described
 	)
 	records = tuple(flatmap(partial(_typed_records, root), typed))
 	return DumpDescriptors(

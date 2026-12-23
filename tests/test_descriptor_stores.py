@@ -11,8 +11,8 @@ import pytest
 
 from dynamic_call_tree_resolution.cli import descriptors
 from dynamic_call_tree_resolution.gcc_dumps import DUMP_FLAG, dump_descriptors
-from tests.dumped_builds import build_units, dumped_build
-from tests.toolchains import host_cc
+from tests.dumped_builds import build_units, dumped_build, written_source
+from tests.toolchains import FIXTURES, host_cc
 
 if TYPE_CHECKING:
 	from pathlib import Path
@@ -24,11 +24,6 @@ _STORE: Final = (
 	"void install(struct ops * p);\n"
 	"void install(struct ops * p) {\n\tp->run = three;\n}\n"
 )
-
-
-def _source(directory: Path, name: str, text: str) -> Path:
-	(directory / name).write_text(text)
-	return directory / name
 
 
 def _host_unit(*flags: str) -> tuple[str, ...]:
@@ -45,7 +40,7 @@ def _host_unit(*flags: str) -> tuple[str, ...]:
 def test_a_unit_that_is_neither_c_nor_assembly_fails(tmp_path: Path, name: str, text: str) -> None:
 	build = build_units(
 		tmp_path / "build",
-		(_source(tmp_path, "a.c", _STORE), _source(tmp_path, name, text)),
+		(written_source(tmp_path, "a.c", _STORE), written_source(tmp_path, name, text)),
 		*_DUMPED,
 		"-Wno-error",
 	)
@@ -54,7 +49,7 @@ def test_a_unit_that_is_neither_c_nor_assembly_fails(tmp_path: Path, name: str, 
 
 
 def test_a_c_source_compiled_as_cpp_fails(tmp_path: Path) -> None:
-	source = _source(tmp_path, "a.c", _STORE)
+	source = written_source(tmp_path, "a.c", _STORE)
 	build = build_units(tmp_path / "build", (source,), *_DUMPED, "-xc++", "-Wno-error")
 	with pytest.raises(ValueError, match=r"a\.c\.obj was not compiled from C"):
 		dump_descriptors(build, tmp_path)
@@ -64,7 +59,7 @@ def test_a_c_source_compiled_as_cpp_fails(tmp_path: Path) -> None:
 def test_an_object_with_its_debug_information_in_another_file_fails(
 	tmp_path: Path, version: str
 ) -> None:
-	source = _source(tmp_path, "a.c", _STORE)
+	source = written_source(tmp_path, "a.c", _STORE)
 	build = build_units(tmp_path / "build", (source,), *_DUMPED, "-gsplit-dwarf", version)
 	with pytest.raises(ValueError, match=r"a\.c\.obj has its debug information in another file"):
 		dump_descriptors(build, tmp_path)
@@ -73,7 +68,7 @@ def test_an_object_with_its_debug_information_in_another_file_fails(
 def test_unwind_tables_alone_are_no_debug_information(tmp_path: Path) -> None:
 	build = build_units(
 		tmp_path / "build",
-		(_source(tmp_path, "a.c", _STORE),),
+		(written_source(tmp_path, "a.c", _STORE),),
 		*("-O2", DUMP_FLAG, "-fasynchronous-unwind-tables"),
 		compiler=_host_unit,
 	)
@@ -93,17 +88,21 @@ def test_unwind_tables_alone_are_no_debug_information(tmp_path: Path) -> None:
 )
 def test_code_without_a_dump_fails(tmp_path: Path, flag: str, text: str) -> None:
 	build = build_units(
-		tmp_path / "build", (_source(tmp_path, "a.c", text),), *_DUMPED, "-ffunction-sections", flag
+		tmp_path / "build",
+		(written_source(tmp_path, "a.c", text),),
+		*_DUMPED,
+		"-ffunction-sections",
+		flag,
 	)
 	with pytest.raises(ValueError, match=r"1 units have code and no alias dump, such as .*/a\.c"):
 		dump_descriptors(build, tmp_path)
 
 
 def test_data_in_a_code_section_is_no_code(tmp_path: Path) -> None:
-	assembly = _source(
+	assembly = written_source(
 		tmp_path, "asm.c", '__asm__(".text\\n.thumb\\nnop\\n");\nextern int elsewhere;\n'
 	)
-	table = _source(
+	table = written_source(
 		tmp_path,
 		"table.c",
 		"void three(void);\n"
@@ -119,11 +118,13 @@ def test_the_command_names_each_unit_that_may_store_what_no_dump_shows(
 ) -> None:
 	build = dumped_build(
 		tmp_path / "build",
-		_source(tmp_path, "a.c", _STORE),
-		_source(tmp_path, "missing.c", "int data;\n"),
-		_source(tmp_path, "takes.S", ".thumb\n.text\nldr r0, =install\nldr r1, =other\nbx lr\n"),
-		_source(tmp_path, "calls.S", ".thumb\n.text\nbl install\nbx lr\n"),
-		_source(tmp_path, "table.S", '.section .vectors, "ax"\n.word install\n'),
+		written_source(tmp_path, "a.c", _STORE),
+		written_source(tmp_path, "missing.c", "int data;\n"),
+		written_source(
+			tmp_path, "takes.S", ".thumb\n.text\nldr r0, =install\nldr r1, =other\nbx lr\n"
+		),
+		written_source(tmp_path, "calls.S", ".thumb\n.text\nbl install\nbx lr\n"),
+		written_source(tmp_path, "table.S", '.section .vectors, "ax"\n.word install\n'),
 	)
 	(build / "CMakeFiles/app.dir/missing.c.obj").unlink()
 	descriptors(build, root=tmp_path, output=tmp_path / "descriptors.txt")
@@ -134,3 +135,134 @@ def test_the_command_names_each_unit_that_may_store_what_no_dump_shows(
 			"is not recorded"
 		),
 	]
+
+
+_FUNCTIONS: Final = "void one(void);\nvoid three(void);\nint volatile sink;\n"
+_USES: Final = (
+	"void install({0} * p);\n"
+	"void install({0} * p) {{\n\tp->run = three;\n}}\n"
+	"void count({0} * p);\n"
+	"void count({0} * p) {{\n\tp->count = 3;\n}}\n"
+	"void call({0} * p);\n"
+	"void call({0} * p) {{\n\tp->run();\n}}\n"
+)
+_FIELDS: Final = "void (*run)(void);\n\tint count;"
+_OTHER_FIELDS: Final = "int run;\n\t\tint more[4];"
+
+
+def _records(build: Path, root: Path) -> tuple[str, ...]:
+	"""Every line but ``writes complete``, without its unit, then the function and line of each gap."""
+	described = dump_descriptors(build, root)
+	return (
+		*("\t".join((line.split("\t")[0], *line.split("\t")[2:])) for line in described.lines),
+		*(
+			line
+			if line.startswith("taken")
+			else "\t".join((line.split("\t")[0], *line.split("\t")[2:]))
+			for line in described.writes[:-1]
+		),
+		*(f"gap\t{gap.at.function}\t{gap.at.line}" for gap in described.gaps),
+	)
+
+
+@pytest.mark.parametrize(
+	("declared", "used", "elsewhere"),
+	[
+		pytest.param(
+			f"struct a {{\n\t{_FIELDS}\n}};\nstruct b {{\n\t{_OTHER_FIELDS}\n}};\ntypedef struct a ops;\n",
+			"ops",
+			"typedef struct b ops;\n\tsink = ((ops const *)p)->run;",
+			id="a typedef of two tagged records",
+		),
+		pytest.param(
+			f"typedef struct {{\n\t{_FIELDS}\n}} ops;\n",
+			"ops",
+			f"typedef struct {{\n\t\t{_OTHER_FIELDS}\n\t}} ops;\n\tsink = ((ops const *)p)->run;",
+			id="a typedef of two unnamed records",
+		),
+		pytest.param(
+			f"typedef struct {{\n\t{_FIELDS}\n}} ops;\n",
+			"ops",
+			"typedef int ops;\n\tsink = *(ops const *)p;",
+			id="a typedef of a record and a scalar",
+		),
+		pytest.param(
+			f"struct ops {{\n\t{_FIELDS}\n}};\n",
+			"struct ops",
+			f"struct ops {{\n\t\t{_OTHER_FIELDS}\n\t}};\n\tsink = ((struct ops const *)p)->run;",
+			id="a tag of two records",
+		),
+		pytest.param(
+			f"struct ops {{\n\t{_FIELDS}\n}};\ntypedef struct {{\n\t{_OTHER_FIELDS}\n}} ops;\n",
+			"struct ops",
+			"sink = ((ops const *)p)->run;",
+			id="a tag, and a typedef of an unnamed record",
+		),
+	],
+)
+def test_a_type_name_with_two_meanings_names_no_record(
+	tmp_path: Path, declared: str, used: str, elsewhere: str
+) -> None:
+	source = written_source(
+		tmp_path,
+		"a.c",
+		f"{_FUNCTIONS}{declared}{_USES.format(used)}"
+		f"void peek(void const * p);\nvoid peek(void const * p) {{\n\t{elsewhere}\n}}\n",
+	)
+	kinds = tuple(
+		tuple(field for index, field in enumerate(line.split("\t")) if index not in (2, 3, 4))
+		for line in _records(dumped_build(tmp_path / "build", source), tmp_path)
+	)
+	assert kinds == (
+		("site", "call", "other", "void (*<Txxxx>) (void)"),
+		("write", "count", "unknown"),
+		("write", "install", "unknown"),
+		("write", "peek", "variable", "sink"),
+		("gap", "install"),
+	)
+
+
+def test_a_locals_name_that_is_a_file_scope_variables_too_names_neither(tmp_path: Path) -> None:
+	assert tuple(
+		line.replace("install\thidden_variables.c\t", "")
+		for line in _records(
+			dumped_build(tmp_path / "build", FIXTURES / "hidden_variables.c"), FIXTURES
+		)
+	) == (
+		"store\t18\t7\tvariable\thook\tfunction\tthree",
+		"store\t18\t7\tvariable\thook.0\tfunction\tthree",
+		"store\t26\t7\tvariable\thook\tparameter\tnext",
+		"store\t26\t7\tvariable\thook.0\tparameter\tnext",
+		"pass\t19\t2\tkeep\t0\tunknown",
+		"pass\t27\t2\tkeep\t0\tunknown",
+		"pass\t28\t2\tkeep\t0\tunknown",
+		"pass\t29\t2\tkeep\t0\tunknown",
+		"write\t16\t13\tunknown",
+		"write\t17\t8\tunknown",
+		"write\t18\t7\tunknown",
+		"write\t23\t15\tunknown",
+		"write\t24\t15\tunknown",
+		"write\t26\t7\tunknown",
+		"taken\tunknown",
+		"gap\tinstall\t16",
+	)
+
+
+def test_a_file_scope_name_like_a_version_of_a_local_is_stored_into(tmp_path: Path) -> None:
+	source = written_source(
+		tmp_path,
+		"a.c",
+		"void three(void);\nint next(int);\nvoid (*hook_1)(void);\nint hook_2;\n"
+		"int install(int hook);\n"
+		"int install(int hook) {\n"
+		"\twhile (hook--) {\n\t\thook = next(hook);\n\t}\n"
+		"\thook_1 = three;\n\thook_2 = 4;\n\treturn hook;\n}\n",
+	)
+	lines = _records(dumped_build(tmp_path / "build", source), tmp_path)
+	assert frozenset(
+		{
+			"store\tinstall\ta.c\t10\t9\tvariable\thook_1\tfunction\tthree",
+			"write\tinstall\ta.c\t10\t9\tvariable\thook_1",
+			"write\tinstall\ta.c\t11\t9\tvariable\thook_2",
+		}
+	) <= frozenset(lines)

@@ -27,11 +27,12 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	ASSIGNMENT,
 	CALL,
 	function_scope,
+	hides_variable,
 	is_static,
 	possible_types,
-	record_layout,
 	type_record,
 )
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import Record
 from dynamic_call_tree_resolution.gcc_dumps.writes import (
 	pointed_member,
 	pointee,
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction, Statement
 	from dynamic_call_tree_resolution.gcc_dumps.expressions import Scope
 	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
+	from dynamic_call_tree_resolution.model import StructureLayout
 
 _RETURN: Final = re.compile(r"^return (.+)$")
 _ARITHMETIC: Final = re.compile(r"^(\S+) \+ (\S+)$")
@@ -122,12 +124,13 @@ def _reached(scope: Scope, pointer: str, offset: str) -> WriteTarget | None:
 
 def _points_to_record(scope: Scope, name: str) -> bool:
 	return unanimous(
-		(pointee(scope, declared) is not None for declared in possible_types(scope, name)), False
+		(isinstance(pointee(scope, declared), Record) for declared in possible_types(scope, name)),
+		False,
 	)
 
 
 def _local(scope: Scope, name: str) -> bool:
-	return not is_static(scope, name) and (
+	return not (is_static(scope, name) or hides_variable(scope, name)) and (
 		name in scope.function.parameters or name in scope.function.declarations
 	)
 
@@ -187,17 +190,30 @@ def _blanked(memory_type: re.Match[str]) -> str:
 	return " " * len(memory_type.group())
 
 
+def _named_layouts(scope: Scope, name: str) -> Iterator[StructureLayout]:
+	"""The layout of each record a name may stand for: the unit may know it by another one."""
+	return (
+		scope.types.layouts[key]
+		for key in (
+			name,
+			*(record.key for record in scope.types.typedefs.values() if record.name == name),
+		)
+		if key in scope.types.layouts
+	)
+
+
 def _scalar(scope: Scope, target: WriteTarget, expression: str) -> bool:
 	"""Whether a write through the address may name no field: it is not of a record."""
 	match target:
 		case Field(record=record, member=member):
-			layout = record_layout(scope, type_record(scope, record))
-			extent = layout.extents.get(member) if layout is not None else None
-			return extent is None or extent.layout is None
+			extents = tuple(layout.extents.get(member) for layout in _named_layouts(scope, record))
+			return not extents or any(extent is None or extent.layout is None for extent in extents)
 		case Variable():
 			variable = _VARIABLE.match(expression)
 			return variable is None or any(
-				declared is None or "*" in declared or type_record(scope, declared) is None
+				declared is None
+				or "*" in declared
+				or not isinstance(type_record(scope, declared), Record)
 				for declared in possible_types(scope, variable.group())
 			)
 		case Unknown():

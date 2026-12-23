@@ -26,10 +26,13 @@ from dynamic_call_tree_resolution.descriptors import (
 from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	ASSIGNMENT,
 	CALL,
+	EXPRESSION,
 	NAMED_SSA,
 	Scope,
 	array_name,
 	function_scope,
+	hides_variable,
+	is_certain,
 	is_ssa,
 	is_variable,
 	member_record,
@@ -38,6 +41,7 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	split_member,
 	variable_symbol,
 )
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import Ambiguous, Record
 from dynamic_call_tree_resolution.model import FUNCTION_POINTER, Field, FunctionPointerMember
 
 if TYPE_CHECKING:
@@ -163,8 +167,13 @@ def _store(scope: Scope, at: Located, target: str, value: str) -> tuple[DumpReco
 	if member is not None:
 		record = member_record(scope, member)
 		layout = record_layout(scope, record)
-		if record is None or layout is None:
-			return (Gap(at=at, statement=f"{target} = {value}"),) if _code(scope, value) else ()
+		if not isinstance(record, Record) or layout is None:
+			return (
+				(Gap(at=at, statement=f"{target} = {value}"),)
+				if _code(scope, value)
+				or (isinstance(record, Ambiguous) and member.member in scope.types.function_members)
+				else ()
+			)
 		return (
 			(
 				StoreRecord(
@@ -177,12 +186,12 @@ def _store(scope: Scope, at: Located, target: str, value: str) -> tuple[DumpReco
 			else ()
 		)
 	return (
-		(
-			StoreRecord(
-				at=at,
-				place=Variable(symbol=variable_symbol(scope, target)),
-				value=_describe(scope, value),
-			),
+		tuple(
+			StoreRecord(at=at, place=Variable(symbol=symbol), value=_describe(scope, value))
+			for symbol in sorted(
+				{variable_symbol(scope, target)}
+				| ({target} if hides_variable(scope, target) else set())
+			)
 		)
 		if is_variable(scope, target) and _may_be_code(scope, target)
 		else ()
@@ -222,13 +231,15 @@ def _loaded(scope: Scope, value: str, source: str) -> Descriptor:
 		record = member_record(scope, member)
 		return (
 			Field(record=record.name, member=member.member)
-			if record is not None
+			if isinstance(record, Record)
 			else _other(scope, value)
 		)
-	if is_variable(scope, source):
+	if is_variable(scope, source) and is_certain(scope, source):
 		return Variable(symbol=variable_symbol(scope, source))
-	if array is not None:
+	if array == EXPRESSION:
 		return Element(array=array)
+	if array is not None and is_variable(scope, array) and is_certain(scope, array):
+		return Element(array=variable_symbol(scope, array))
 	return _other(scope, value)
 
 

@@ -11,18 +11,24 @@ from itertools import groupby
 from typing import TYPE_CHECKING, Final
 
 from elftools.elf.elffile import ELFFile
-from salix import Struct
+from salix import Struct, replace
 
 from dynamic_call_tree_resolution.composition import flatmap, merged
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import (
+	Ambiguous,
+	Record,
+	ambiguous_types,
+	record_typedefs,
+)
+from dynamic_call_tree_resolution.gcc_dumps.unnamed import UnitRecords, unnamed_records
 from dynamic_call_tree_resolution.loader.dwarf import die_name, every_die, int_value
 from dynamic_call_tree_resolution.loader.layouts import (
 	die_type,
 	layout_name,
-	strip_qualifiers,
 	structure_layouts,
 )
 from dynamic_call_tree_resolution.loader.sections import elf_symbol_table
-from dynamic_call_tree_resolution.model import ANONYMOUS
+from dynamic_call_tree_resolution.model import FUNCTION_POINTER
 
 if TYPE_CHECKING:
 	from collections.abc import Iterable, Iterator, Mapping
@@ -32,6 +38,8 @@ if TYPE_CHECKING:
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 	from elftools.elf.sections import Symbol, SymbolTableSection
 
+	from dynamic_call_tree_resolution.gcc_dumps.typedefs import NamedRecord
+	from dynamic_call_tree_resolution.gcc_dumps.unnamed import Place, SharedName, UnnamedRecord
 	from dynamic_call_tree_resolution.model import StructureLayout
 
 _NUMBERED: Final = re.compile(r"^([A-Za-z_]\w*)\.\d+$")
@@ -49,13 +57,6 @@ class _CLanguage(IntEnum):
 	DW_LANG_C23 = 0x3E
 
 
-class Record(Struct):
-	"""A structure or union: the name the plugin prints, and its layout's key."""
-
-	name: str
-	key: str
-
-
 class UnitTypes(Struct):
 	"""What one unit's own debug information says about the names its dump uses."""
 
@@ -67,6 +68,11 @@ class UnitTypes(Struct):
 	functions: frozenset[str]
 	statics: Mapping[str, str]
 	"""The symbol of each function-scope static whose name no other one in the unit shares."""
+	ambiguous: frozenset[str] = frozenset()
+	"""The typedefs, tags and layout keys that can each stand for two records."""
+	function_members: frozenset[str] = frozenset()
+	"""The names of the members, of any record, that are function pointers."""
+	unnamed: UnitRecords = UnitRecords()
 
 
 class _NumberedSymbol(Struct, order=True):
@@ -92,9 +98,11 @@ def unit_types(object_path: Path) -> UnitTypes:
 		)
 		_check_language(object_path, dwarf)
 		dies = tuple(every_die(dwarf))
+		_check_types(object_path, dies)
+		layouts = structure_layouts(dwarf)
 		return UnitTypes(
-			layouts=structure_layouts(dwarf),
-			typedefs=merged(map(_typedef, dies)),
+			layouts=layouts,
+			typedefs=record_typedefs(dies),
 			variables={
 				die_name(die): layout_name(die_type(die))
 				for die in reversed(
@@ -110,7 +118,47 @@ def unit_types(object_path: Path) -> UnitTypes:
 				if die.tag == "DW_TAG_subprogram" and "DW_AT_name" in die.attributes
 			),
 			statics=_statics(elf_symbol_table(elf)),
+			ambiguous=ambiguous_types(dies),
+			function_members=frozenset(map(die_name, filter(_function_pointer, dies))),
+			unnamed=unnamed_records(dwarf, dies, layouts),
 		)
+
+
+def _function_pointer(die: DIE) -> bool:
+	return (
+		die.tag == "DW_TAG_member"
+		and "DW_AT_name" in die.attributes
+		and layout_name(die_type(die)) == FUNCTION_POINTER
+	)
+
+
+def with_shared_names(types: UnitTypes, names: Mapping[Place, SharedName]) -> UnitTypes:
+	"""The unit's types, with each unnamed record called what the whole build calls it."""
+	shared = merged(
+		dict.fromkeys(record.keys, _shared_record(record, names[record.place]))
+		for record in types.unnamed.records
+		if record.place in names
+	)
+	return replace(
+		types,
+		typedefs={
+			**{
+				typedef: _renamed(record, shared.get(record.key))
+				for typedef, record in types.typedefs.items()
+			},
+			**{key: record for key, record in shared.items() if isinstance(record, Record)},
+		},
+		ambiguous=types.ambiguous
+		| frozenset(key for key, record in shared.items() if isinstance(record, Ambiguous)),
+	)
+
+
+def _shared_record(record: UnnamedRecord, name: SharedName) -> NamedRecord:
+	return Record(name=name, key=record.key) if isinstance(name, str) else name
+
+
+def _renamed(record: Record, shared: NamedRecord | None) -> Record:
+	return shared if isinstance(shared, Record) else record
 
 
 def _check_language(object_path: Path, dwarf: DWARFInfo) -> None:
@@ -126,6 +174,16 @@ def _check_language(object_path: Path, dwarf: DWARFInfo) -> None:
 		)
 	if any(int_value(unit.attributes["DW_AT_language"]) not in _CLanguage for unit in units):
 		raise ValueError(f"{object_path} was not compiled from C, the only language dctr reads")
+
+
+def _check_types(object_path: Path, dies: Iterable[DIE]) -> None:
+	if any(
+		"DW_AT_type" in die.attributes and die.attributes["DW_AT_type"].form == "DW_FORM_ref_sig8"
+		for die in dies
+	):
+		raise ValueError(
+			f"{object_path} has its types in units of their own: build without -fdebug-types-section"
+		)
 
 
 def _statics(symtab: SymbolTableSection | None) -> Mapping[str, str]:
@@ -160,29 +218,3 @@ def _static_name(numbered: _NumberedSymbol) -> str:
 
 def table_symbols(symtab: SymbolTableSection | None) -> Iterable[Symbol]:
 	return symtab.iter_symbols() if symtab is not None else ()
-
-
-def _typedef(die: DIE) -> dict[str, Record]:
-	record = (
-		_record(die) if die.tag == "DW_TAG_typedef" and "DW_AT_name" in die.attributes else None
-	)
-	return {die_name(die): record} if record is not None else {}
-
-
-def _record(typedef: DIE) -> Record | None:
-	"""The structure or union a typedef names, or None."""
-	target = strip_qualifiers(die_type(typedef))
-	if target is None or target.tag not in ("DW_TAG_structure_type", "DW_TAG_union_type"):
-		return None
-	key = layout_name(typedef)
-	kind = "union" if target.tag == "DW_TAG_union_type" else "struct"
-	return Record(name=key if key.startswith(("struct ", "union ")) else f"{kind} {key}", key=key)
-
-
-def anonymous_name(key: str) -> str:
-	"""A layout key as the plugin names its record: an anonymous one loses its DIE offset.
-
-	>>> anonymous_name("union <anonymous>@0x1a2b"), anonymous_name("struct device")
-	('union <anonymous>', 'struct device')
-	"""
-	return key.split("@", 1)[0] if f"{ANONYMOUS}@" in key else key

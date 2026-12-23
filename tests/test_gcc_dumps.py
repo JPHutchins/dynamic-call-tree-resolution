@@ -21,7 +21,7 @@ from dynamic_call_tree_resolution.cli import descriptors
 from dynamic_call_tree_resolution.descriptors import load_descriptors, parse_descriptors
 from dynamic_call_tree_resolution.gcc_dumps import DUMP_FLAG, DumpDescriptors, dump_descriptors
 from dynamic_call_tree_resolution.gcc_dumps.dump import dump_functions
-from dynamic_call_tree_resolution.gcc_dumps.names import Record, UnitTypes, unit_types
+from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes, unit_types
 from dynamic_call_tree_resolution.gcc_dumps.records import (
 	Gap,
 	Located,
@@ -31,6 +31,7 @@ from dynamic_call_tree_resolution.gcc_dumps.records import (
 	unit_records,
 )
 from dynamic_call_tree_resolution.gcc_dumps.taken import taken_line, unit_taken
+from dynamic_call_tree_resolution.gcc_dumps.typedefs import Record
 from dynamic_call_tree_resolution.gcc_dumps.writes import EVERY_STORE, unit_writes, write_line
 from dynamic_call_tree_resolution.model import (
 	EmbeddedStructMember,

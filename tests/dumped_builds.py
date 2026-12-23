@@ -6,16 +6,18 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 from typing import TYPE_CHECKING, Protocol
 
 from salix import Struct
 
-from dynamic_call_tree_resolution.gcc_dumps import DUMP_FLAG
+from dynamic_call_tree_resolution.gcc_dumps import DUMP_FLAG, dump_descriptors
 from tests.toolchains import FIXTURES, cortex_m3_unit
 
 if TYPE_CHECKING:
+	from collections.abc import Mapping
 	from pathlib import Path
 
 	class _Compiler(Protocol):
@@ -68,3 +70,39 @@ def compile_commands(directory: Path, compiles: tuple[Compile, ...]) -> tuple[di
 
 def dumped_build(directory: Path, *sources: Path) -> Path:
 	return build_units(directory, sources or (FIXTURES / "gcc_dumps.c",), "-O2", "-g", DUMP_FLAG)
+
+
+def written_source(directory: Path, name: str, text: str) -> Path:
+	"""A source file older than any dump, even when the clock steps back."""
+	(directory / name).write_text(text)
+	os.utime(directory / name, (0, 0))
+	return directory / name
+
+
+def described_build(directory: Path, sources: Mapping[str, str], *flags: str) -> frozenset[str]:
+	"""Every record of a build, by its kind, function and what it says, without unit and place."""
+	written = tuple(written_source(directory, name, text) for name, text in sources.items())
+	described = dump_descriptors(
+		build_units(
+			directory / "build",
+			tuple(source for source in written if source.suffix == ".c"),
+			"-O2",
+			"-g",
+			DUMP_FLAG,
+			*flags,
+		),
+		directory,
+	)
+	return frozenset(
+		(
+			*(
+				"\t".join(
+					field
+					for index, field in enumerate(line.split("\t"))
+					if index not in (1, 3, 4, 5) or line.startswith("taken")
+				)
+				for line in (*described.lines, *described.writes[:-1])
+			),
+			*(f"gap\t{gap.at.function}" for gap in described.gaps),
+		)
+	)
