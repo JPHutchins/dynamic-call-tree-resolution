@@ -303,7 +303,8 @@ def _comes_back_from_a_trap(machine: Machine, graph: FunctionGraph, last: Block)
 		frozenset(
 			block.start
 			for block in graph.blocks
-			if block.instructions[-1].id in ARM_CALLS and not arm_predicated(block.instructions[-1])
+			if block.instructions[-1].id in ARM_CALLS
+			and not arm_predicated(block.instructions[-1])
 		),
 	)
 	return any(

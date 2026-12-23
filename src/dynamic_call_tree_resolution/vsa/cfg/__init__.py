@@ -18,6 +18,7 @@ from dynamic_call_tree_resolution.vsa.cfg.blocks import returning_blocks as retu
 from dynamic_call_tree_resolution.vsa.cfg.exits import function_falls as function_falls
 from dynamic_call_tree_resolution.vsa.cfg.exits import function_strays as function_strays
 from dynamic_call_tree_resolution.vsa.cfg.graphs import control_flow_graphs as control_flow_graphs
+from dynamic_call_tree_resolution.vsa.cfg.link_register import leaves as leaves
 from dynamic_call_tree_resolution.vsa.cfg.transfers import DirectCall as DirectCall
 from dynamic_call_tree_resolution.vsa.cfg.transfers import DirectTransfer as DirectTransfer
 from dynamic_call_tree_resolution.vsa.cfg.transfers import MemorySite as MemorySite

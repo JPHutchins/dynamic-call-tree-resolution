@@ -10,11 +10,19 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Final, assert_never
 
+from capstone import arm_const
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import flatmap, merged
 from dynamic_call_tree_resolution.model import Address, InstructionFamily
-from dynamic_call_tree_resolution.vsa.cfg import predecessors
+from dynamic_call_tree_resolution.vsa.cfg import (
+	CallsNoReturn,
+	EntersCode,
+	LeavesNoReturnInline,
+	leaves,
+	predecessors,
+)
+from dynamic_call_tree_resolution.vsa.conditions import Conditional
 from dynamic_call_tree_resolution.vsa.escape.image import (
 	Image,
 	containing,
@@ -35,13 +43,16 @@ from dynamic_call_tree_resolution.vsa.escape.values import (
 	join,
 	size,
 	union,
+	without,
 )
 
 if TYPE_CHECKING:
 	from collections.abc import Callable, Iterator, Mapping
 	from concurrent.futures import Executor
 
-	from dynamic_call_tree_resolution.model import Function, Program
+	from capstone import CsInsn
+
+	from dynamic_call_tree_resolution.model import Program
 	from dynamic_call_tree_resolution.span import Span
 	from dynamic_call_tree_resolution.vsa.cfg import Block, FunctionGraph
 
@@ -102,21 +113,15 @@ def _arm_escapes(
 
 
 def _scan_graph(image: Image, graph: FunctionGraph) -> _Scan:
-	return _scan(image, graph.function, graph.blocks, graph.entries)
-
-
-def _scan(
-	image: Image, function: Function, blocks: tuple[Block, ...], entries: tuple[Address, ...]
-) -> _Scan:
-	by_start = {block.start: block for block in blocks}
+	by_start = {block.start: block for block in graph.blocks}
 	scope = Scope(
 		blocks=frozenset(by_start),
 		returned=frozenset()
-		if function.signature is not None and function.signature.return_type == "void"
+		if graph.function.signature is not None and graph.function.signature.return_type == "void"
 		else RETURNED,
 	)
-	roots = (blocks[0].start, *entries)
-	carriers = _carriers(blocks, by_start, roots)
+	roots = (graph.blocks[0].start, *graph.entries)
+	carriers = _carriers(graph.blocks, by_start, roots)
 	in_states: dict[Address, Registers] = dict.fromkeys(roots, UNKNOWN)
 	effects: list[Effects] = []
 	for seed in chain(roots, (start for start in by_start if start not in roots)):
@@ -128,27 +133,67 @@ def _scan(
 			block = by_start[worklist.pop()]
 			registers = in_states[block.start]
 			before_last = registers
-			for instruction in block.instructions:
+			for instruction in _stepped(block):
 				before_last = registers
 				stepped = step(image, scope, instruction, registers, block.successors)
 				registers = stepped.registers
 				effects.append(stepped.effects)
-			if block.falls is not None or block.enters is not None:
-				effects.append(
-					Effects(escaped=union(*before_last.held.values(), *registers.held.values()))
-				)
-			for successor in block.successors:
+				if block.start in graph.subroutines and leaves(instruction, block, by_start.keys()):
+					effects.append(
+						_escaping(without(before_last, instruction.regs_access()[1]), registers)
+					)
+			if (
+				block.falls is not None
+				or block.enters is not None
+				or (isinstance(block.condition, EntersCode) and block.condition.returned)
+			):
+				effects.append(_escaping(before_last, registers))
+			for edge in _edge_registers(block, registers):
 				joined = join(
-					in_states.get(successor),
-					registers,
-					carries=carriers.get(_Edge(source=block.start, destination=successor)),
+					in_states.get(edge.successor),
+					edge.registers,
+					carries=carriers.get(_Edge(source=block.start, destination=edge.successor)),
 				)
 				if size(joined.escaped):
 					effects.append(Effects(escaped=joined.escaped))
-				if joined.registers != in_states.get(successor):
-					in_states[successor] = joined.registers
-					worklist.append(successor)
+				if joined.registers != in_states.get(edge.successor):
+					in_states[edge.successor] = joined.registers
+					worklist.append(edge.successor)
 	return _scanned(image, tuple(effects))
+
+
+def _escaping(before: Registers, after: Registers) -> Effects:
+	return Effects(escaped=union(*before.held.values(), *after.held.values()))
+
+
+def _stepped(block: Block) -> tuple[CsInsn, ...]:
+	return (
+		block.instructions[:-1] if isinstance(block.condition, EntersCode) else block.instructions
+	)
+
+
+class _EdgeRegisters(Struct):
+	"""A successor, with what the registers hold on the way there."""
+
+	successor: Address
+	registers: Registers
+
+
+def _edge_registers(block: Block, registers: Registers) -> Iterator[_EdgeRegisters]:
+	match block.condition:
+		case EntersCode(entered=entered, returned=returned, skipped=skipped):
+			return chain(
+				(
+					_EdgeRegisters(successor, without(registers, (arm_const.ARM_REG_LR,)))
+					for successor in entered
+				),
+				(_EdgeRegisters(successor, UNKNOWN) for successor in returned),
+				(_EdgeRegisters(successor, registers) for successor in skipped),
+			)
+		case Conditional() | CallsNoReturn() | LeavesNoReturnInline() | None:
+			return (_EdgeRegisters(successor, registers) for successor in block.successors)
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
 class _Edge(Struct):

@@ -26,6 +26,8 @@ from tests.programs import build_program, span
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
+	from dynamic_call_tree_resolution.span import Span
+
 _AFTER_FIRST: Final = (
 	("second", 0x2000_0004, 4, "unsigned int"),
 	("third", 0x2000_0008, 8, "long long int"),
@@ -443,6 +445,38 @@ def test_whatever_a_register_holds_escapes_into_a_middle(held: str) -> None:
 		_unescaped(_with_other(_program(f"{held}00f01db800bf00bf00000020"), "00bf00bf"))
 		== _ALL_BUT_FIRST
 	)
+
+
+def test_whatever_a_register_holds_escapes_into_a_middle_that_comes_back() -> None:
+	"""``push {lr}; ldr r4, =first; bl 1f; pop {pc}; 1: movs r4, #0; bx lr``."""
+	assert _unescaped(_program("00b5034c00f001f800bd0024704700bf00000020")) == _ALL_BUT_FIRST
+
+
+@pytest.mark.parametrize(
+	("code", "store_targets"),
+	[
+		pytest.param(
+			"00b5034b00f001f8fee7186000bd00bf00000020",
+			{0x100A: frozenset({span(0x2000_0000, 0x2000_0004)})},
+			id="that never comes back",
+		),
+		pytest.param(
+			"dff8104000b500f003f80c44206000bd014c70470000002008000020",
+			{},
+			id="that comes back with another address",
+		),
+		pytest.param(
+			"00b5042500f004f8024c2c44206000bd0825704700000020",
+			{0x100C: frozenset({span(0x2000_0000, 0x2000_0004)})},
+			id="that comes back with another offset",
+		),
+	],
+)
+def test_a_store_through_an_address_goes_to_its_object_past_a_call_into_a_middle(
+	code: str, store_targets: Mapping[int, frozenset[Span]]
+) -> None:
+	"""A store that follows ``bl 1f``, or that is at ``1f``."""
+	assert _escapes(_program(code)).store_targets == store_targets
 
 
 @pytest.mark.parametrize("other", ["00bf00bf", "e2e700bf"], ids=["alone", "entered past it"])

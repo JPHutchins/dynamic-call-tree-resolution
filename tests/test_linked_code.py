@@ -184,6 +184,71 @@ _UNKNOWN = {"anything"}
 		),
 		pytest.param(
 			"""push {r4, lr}
+			ldr r4, =cell
+			bl 1f
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}
+			1: ldr r3, =two
+			str r3, [r4]
+			bx lr""",
+			_RETURNS,
+			_UNKNOWN,
+			id="a subroutine that stores into an object",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			bl 1f
+			ldr r3, =two
+			str r3, [r4]
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}
+			1: ldr r4, =cell
+			bx lr""",
+			_RETURNS,
+			_UNKNOWN,
+			id="a subroutine that hands back the address of an object",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			bl other + 2
+			ldr r3, =two
+			str r3, [r4]
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}""",
+			"""bx lr
+			ldr r4, =cell
+			bx lr""",
+			_UNKNOWN,
+			id="a subroutine in another function that hands back the address of an object",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			bl 1f
+			ldr r3, =two
+			str r3, [r4]
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}
+			1: b other + 2""",
+			"""bx lr
+			ldr r4, =cell
+			bx lr""",
+			_UNKNOWN,
+			id="a subroutine that goes on into another function, which hands back an address",
+		),
+		pytest.param(
+			"""push {r4, lr}
 			ldr r4, =one
 			bl 1f
 			blx r4
@@ -269,6 +334,68 @@ _UNKNOWN = {"anything"}
 			_RETURNS,
 			{"one", "two"},
 			id="a subroutine that leaves to an address its caller pushed",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			bl other + 4
+			ldr r3, =two
+			str r3, [r4]
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}""",
+			"""bl forever
+			ldr r4, =cell
+			adr r3, 5f
+			movs r2, #0
+			ldr.w pc, [r3, r2, lsl #2]
+			.balign 4
+			5: .word past_the_end + 1""",
+			_UNKNOWN,
+			id="a subroutine that hands back an address through a table jump",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			bl other + 2
+			ldr r3, =two
+			str r3, [r4]
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}""",
+			"""bx lr
+			push {r3, lr}
+			mov r5, sp
+			ldr r4, =cell
+			add sp, #8
+			cmp r5, #0
+			it ne
+			ldmne.w r5, {r3, pc}
+			movs r4, #0
+			cmp r5, #9
+			beq 6f
+			nop
+			6: bx lr""",
+			_UNKNOWN,
+			id="a subroutine that hands back an address from inside a block",
+		),
+		pytest.param(
+			"""push {r4, lr}
+			bl 1f
+			ldr r3, =two
+			str r3, [r12]
+			ldr r2, =cell
+			ldr r3, [r2]
+			movs r2, #0
+			blx r3
+			pop {r4, pc}
+			1: ldr r12, =cell
+			b past_the_end""",
+			_RETURNS,
+			_UNKNOWN,
+			id="a subroutine that hands back an address in r12 through another function",
 		),
 		pytest.param(
 			"""push {r4, r5, r6, lr}

@@ -99,6 +99,8 @@ class FunctionGraph(Struct):
 	"""Whether control may come back from a call of it."""
 	unaccounted: frozenset[Address] = frozenset()
 	"""The blocks control may also reach by a return, a register jump or a call from the function."""
+	subroutines: frozenset[Address] = frozenset()
+	"""The blocks that may return to the instruction after a branch with link into them."""
 
 
 def every_instruction(blocks: Iterable[Block]) -> Iterator[CsInsn]:

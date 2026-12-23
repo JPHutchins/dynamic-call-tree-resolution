@@ -74,6 +74,11 @@ def one_way_branches(
 	)
 
 
+def leaves(instruction: CsInsn, block: Block, own: AbstractSet[Address]) -> bool:
+	"""Whether the block's instruction may go to code outside the function, other than by a call."""
+	return _jumps_away(instruction) or _branches_out(instruction, block, own)
+
+
 def _one_way(
 	graph: FunctionGraph,
 	targets: Mapping[Address, Address],
