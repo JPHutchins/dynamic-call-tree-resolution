@@ -16,7 +16,9 @@ import pytest
 from salix import Struct, replace
 
 from dynamic_call_tree_resolution import (
+	StackEntryReport,
 	Unbounded,
+	UnboundedStack,
 	build_report,
 	extract_call_sites,
 	load,
@@ -54,6 +56,7 @@ from tests.decode_oracle import (
 	unreadable,
 )
 from tests.dwarf_call_values import checked
+from tests.programs import span
 from tests.sites import tracked_values
 from tests.toolchains import (
 	FIXTURES,
@@ -179,6 +182,7 @@ ARM_CASES: tuple[tuple[str, str], ...] = (
 	("section_walk.c", "walk"),
 	("cast_handler.c", "main"),
 	("assembly_call.c", "run"),
+	("assembly_store.c", "run"),
 	("noreturn_call.c", "run"),
 	("stack_argument.c", "run"),
 	("stack_argument.c", "taken"),
@@ -203,12 +207,20 @@ CONFIG_LOOP_IMAGES = tuple(
 	for level in ARM_LEVELS
 )
 
+ASSEMBLY_LEAVES_IMAGES = tuple(
+	Image(source="assembly_leaves.c", platform=platform, flags=(level, *variant))
+	for platform in (Platform.CORTEX_M3, Platform.CORTEX_A15)
+	for variant in ((), ("-DMIDDLE",))
+	for level in ARM_LEVELS
+)
+
 CANDIDATES = (
 	*(
 		cell
 		for source, caller in (*ARM_CASES, ("predicated_call.c", "predicated_call_case"))
 		for cell in _arm(Platform.CORTEX_M3, source, caller, {})
 	),
+	*((Case(image=image, caller="run"), ()) for image in ASSEMBLY_LEAVES_IMAGES),
 	*(
 		(Case(image=image, caller="run"), ())
 		for image in CONFIG_LOOP_IMAGES
@@ -517,6 +529,33 @@ def test_the_stack_reaches_a_target_whose_address_only_unsized_assembly_computes
 	][:5] == ["reset", "main", "install", "run", "deep"]
 
 
+@pytest.mark.parametrize(
+	"image",
+	[
+		pytest.param(image, id=_image_id(image))
+		for image in ASSEMBLY_LEAVES_IMAGES
+		if image.platform is Platform.CORTEX_M3
+	],
+)
+def test_an_exact_reset_counts_the_frames_below_the_assembly_that_runs_into_another_function(
+	image: Image, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+	stack(
+		tmp_path,
+		_build(
+			replace(image, flags=(*image.flags, "-fstack-usage", "-fcallgraph-info=su,da")),
+			tmp_path,
+		),
+		json=True,
+	)
+	(reset,) = (
+		row
+		for row in msgspec.json.decode(capsys.readouterr().out, type=tuple[StackEntryReport, ...])
+		if row.entry == "reset"
+	)
+	assert isinstance(reset.bound, UnboundedStack) or reset.bound.bytes >= 48
+
+
 @pytest.mark.parametrize("image", [pytest.param(image, id=_image_id(image)) for image in IMAGES])
 def test_every_function_a_site_candidate_names_is_address_taken(
 	image: Image, outcomes: Mapping[Image, Outcome]
@@ -548,6 +587,26 @@ def test_a_call_to_a_function_that_only_loops_has_no_fall_through(
 		for block in graph.blocks
 		if isinstance(block.condition, CallsNoReturn)
 	} >= {"run"}
+
+
+@pytest.mark.parametrize(
+	"image",
+	[
+		pytest.param(image, id=_image_id(image))
+		for image in IMAGES
+		if image.source == "assembly_store.c"
+	],
+)
+def test_a_store_only_unsized_assembly_makes_reaches_the_hook_c_calls_through(
+	image: Image, outcomes: Mapping[Image, Outcome]
+) -> None:
+	program = load(outcomes[image].elf)
+	(hook,) = (item for item in program.objects.values() if item.name == "hook")
+	resolution = resolve(program, only_tracked_writes=(span(hook.address, hook.address + 4),))
+	assert {
+		site.caller: frozenset(candidate.name for candidate in site.candidates)
+		for site in build_report(program, resolution.assignments, resolution.sites).call_sites
+	}["run"] == outcomes[image].observations["run"]
 
 
 @pytest.mark.parametrize(

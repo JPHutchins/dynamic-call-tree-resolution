@@ -17,10 +17,13 @@ from dynamic_call_tree_resolution.model import (
 	BARE_METAL,
 	Address,
 	CallSite,
+	Dead,
 	InstructionFamily,
 	Machine,
+	Unreached,
 )
 from dynamic_call_tree_resolution.vsa.abi import (
+	arm_predicated,
 	is_data,
 	normalized,
 )
@@ -34,6 +37,7 @@ from dynamic_call_tree_resolution.vsa.analysis.rounds import (
 	ThreadSites,
 	analysis_roots,
 	final_result,
+	gap_entries,
 	global_fixpoint,
 	thread_sites,
 )
@@ -43,18 +47,22 @@ from dynamic_call_tree_resolution.vsa.analysis.seeds import (
 from dynamic_call_tree_resolution.vsa.cfg import (
 	FunctionGraph,
 	control_flow_graphs,
+	function_falls,
+	function_strays,
 )
 from dynamic_call_tree_resolution.vsa.entry_loads import entry_loads
 from dynamic_call_tree_resolution.vsa.escape import escapes
 from dynamic_call_tree_resolution.vsa.fallback import address_taken, referenced_only_at, referrers
 from dynamic_call_tree_resolution.vsa.interpret import every_observation
+from dynamic_call_tree_resolution.vsa.lattice import Known, Top
+from dynamic_call_tree_resolution.vsa.links import functions_by_start
 from dynamic_call_tree_resolution.vsa.memory import Context, context_for
 from dynamic_call_tree_resolution.vsa.state import NO_WRITES, join_states, top_seed
 
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
-	from capstone import ArmCsOperand, CsOperand
+	from capstone import ArmCsOperand, CsInsn, CsOperand
 
 	from dynamic_call_tree_resolution.model import (
 		Program,
@@ -79,6 +87,10 @@ class Analysis(Struct):
 	"""Every call the final pass saw reach a known function, with the arguments it passes."""
 	unplaced: frozenset[Address]
 	"""Where each store the final pass can't place is."""
+	falls: Mapping[Address, Address]
+	"""Where control runs past the end of a function's code, by where the function starts."""
+	strays: Mapping[Address, frozenset[Address]]
+	"""Where a function branches or calls to that no function starts at, by where it starts."""
 
 
 def analyze(
@@ -123,9 +135,12 @@ def analyze(
 	}
 	creation = thread_creation(program, rtos, taken, references)
 	roots = dict.fromkeys(
-		analysis_roots(program, functions, taken)
-		- entry_seeds.keys()
-		- (frozenset({creation.trampoline}) if creation is not None else frozenset()),
+		gap_entries(functions)
+		| (
+			analysis_roots(program, functions, taken)
+			- entry_seeds.keys()
+			- (frozenset({creation.trampoline}) if creation is not None else frozenset())
+		),
 		top,
 	)
 	loads = entry_loads(program, functions)
@@ -163,8 +178,9 @@ def analyze(
 			executor.map(partial(final_result, program, final_context, final.seeds), functions)
 		)
 		seeded_threads = flatmap(lambda entry: threads_by_entry[entry], seeded_entries)
+		sites = tuple(flatmap(lambda result: result.sites, results))
 		return Analysis(
-			sites=tuple(flatmap(lambda result: result.sites, results)),
+			sites=sites,
 			context=final_context,
 			seeded=frozenset(thread.name for thread in seeded_threads),
 			threads={
@@ -176,7 +192,47 @@ def analyze(
 			address_taken=taken,
 			observations=tuple(flatmap(every_observation, results)),
 			unplaced=frozenset(flatmap(_unplaced, results)),
+			falls=_falls_that_return(program.machine, blocks_by_function, sites),
+			strays=function_strays(
+				program.machine, blocks_by_function, functions_by_start(program).keys()
+			),
 		)
+
+
+def _falls_that_return(
+	machine: Machine, graphs: Mapping[Address, FunctionGraph], sites: tuple[CallSite, ...]
+) -> dict[Address, Address]:
+	"""Falls, but for those after a call through a register that only reaches what never returns."""
+	stopped = tuple(site for site in sites if _never_comes_back(machine, graphs, site))
+	return {
+		start: address
+		for start, address in function_falls(graphs).items()
+		if not _stops_at(machine, start, graphs[start].blocks[-1].instructions[-1], stopped)
+	}
+
+
+def _stops_at(
+	machine: Machine, start: Address, last: CsInsn, stopped: tuple[CallSite, ...]
+) -> bool:
+	return any(
+		site.site_address == last.address and normalized(site.caller_address, machine) == start
+		for site in stopped
+	) and not arm_predicated(last)
+
+
+def _never_comes_back(
+	machine: Machine, graphs: Mapping[Address, FunctionGraph], site: CallSite
+) -> bool:
+	match site.target:
+		case Known(values=values):
+			reached = tuple(graphs.get(normalized(Address(value), machine)) for value in values)
+			return bool(reached) and all(
+				graph is not None and not graph.returns for graph in reached
+			)
+		case Top() | Unreached() | Dead():
+			return False
+		case _ as unreachable:
+			assert_never(unreachable)
 
 
 def _unplaced(result: FunctionResult) -> frozenset[Address]:

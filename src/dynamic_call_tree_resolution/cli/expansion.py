@@ -38,6 +38,7 @@ from dynamic_call_tree_resolution.cli.measures import (
 	exception_priority_levels,
 	image_function_names,
 	own_thread_graphs,
+	recorded_exits,
 	register_callers,
 	resolved_callers,
 	stack_nodes,
@@ -78,7 +79,7 @@ from dynamic_call_tree_resolution.vsa.vectors import (
 )
 
 if TYPE_CHECKING:
-	from collections.abc import Callable
+	from collections.abc import Callable, Mapping
 	from pathlib import Path
 
 	from dynamic_call_tree_resolution.call_sites import ProgramResolution
@@ -185,26 +186,39 @@ def expand_from_elf(
 		fallback=resolution.fallback,
 	)
 	unresolved = unresolved_slots(image.program, resolution.assignments)
-	measure = code_measure(image.program)
+	measure = code_measure(image.program, resolution.falls)
 	register = register_callers(image, measure, resolution.sites, artifacts.frames)
 	unrecorded = unrecorded_sites(image, resolution.sites, (*in_image_edges, *register.edges))
 	graph_edges = (*artifacts.edges, *register.edges, *unrecorded)
 	complete = resolved_callers(image, resolution.sites, candidates.targets_by_caller, graph_edges)
-	expanded = expand_indirect_calls(
-		graph_edges,
-		candidates.targets_by_caller,
-		candidates.fallback,
-		narrowed_by_caller=narrowed_by_caller,
-		complete=complete,
+	nodes = stack_nodes(image, model)
+	thread_names = frozenset(thread.name for thread in model.threads) | frozenset(
+		thread.name for thread in model.system_threads
+	)
+	exits = recorded_exits(
+		image,
+		resolution,
+		in_image_edges,
+		artifacts.frames,
+		thread_names | frozenset(frame.function for frame in nodes.frames),
+	)
+	expanded = (
+		*expand_indirect_calls(
+			graph_edges,
+			candidates.targets_by_caller,
+			candidates.fallback,
+			narrowed_by_caller=narrowed_by_caller,
+			complete=complete,
+		),
+		*exits,
 	)
 	binary = _binary_edges(image, measure, expanded, artifacts.frames)
 	threads = thread_graph(
 		image,
 		model,
-		(*in_image_edges, *binary, *register.edges),
+		(*in_image_edges, *exits, *binary, *register.edges),
 		(*artifacts.frames, *register.frames),
 	)
-	nodes = stack_nodes(image, model)
 	code = code_measures(
 		image,
 		measure,
@@ -223,8 +237,7 @@ def expand_from_elf(
 			*register.frames,
 			*code.frames,
 		),
-		threads=frozenset(thread.name for thread in model.threads)
-		| frozenset(thread.name for thread in model.system_threads),
+		threads=thread_names,
 		hardware_roots=hardware_roots,
 		exceptions=exceptions,
 		priority_levels=exception_priority_levels(image.elf, exceptions),
@@ -234,7 +247,13 @@ def expand_from_elf(
 				image,
 				model,
 				resolution,
-				(*in_image_edges, *unrecorded, *binary),
+				(
+					*in_image_edges,
+					*unrecorded,
+					*exits,
+					*binary,
+					*_fall_edges(image, resolution.falls, (*register.edges, *code.edges)),
+				),
 				Targets(
 					candidates=candidates,
 					narrowed_by_caller=narrowed_by_caller,
@@ -501,6 +520,17 @@ def _binary_edges(
 			key=call_pair,
 		)
 	)
+
+
+def _fall_edges(
+	image: Image, falls: Mapping[Address, Address], edges: tuple[CallEdge, ...]
+) -> tuple[CallEdge, ...]:
+	pairs = frozenset(
+		CallPair(caller=image.names[start], callee=image.names[into])
+		for start, into in falls.items()
+		if start in image.names and into in image.names
+	)
+	return tuple(edge for edge in edges if call_pair(edge) in pairs)
 
 
 def _handler_names(image: Image, stack: HandlerStack | None) -> HandlerNames | None:

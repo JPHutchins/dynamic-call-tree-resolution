@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from itertools import groupby
+from itertools import filterfalse, groupby
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, assert_never
 
@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 	from elftools.dwarf.compileunit import CompileUnit
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 	from elftools.elf.sections import Symbol, SymbolTableSection
+
+	from dynamic_call_tree_resolution.span import Span
 
 
 def defined_function_names(path: Path) -> frozenset[str]:
@@ -154,6 +156,44 @@ def never_returns(dwarf: DWARFInfo | None, machine: Machine) -> frozenset[Addres
 	return frozenset(
 		_code_start(_low_pc(die), machine) for die in _subprograms_with_code(dwarf) if noreturn(die)
 	)
+
+
+def codeless_never_returns(
+	dwarf: DWARFInfo | None,
+	symtab: SymbolTableSection | None,
+	functions: Iterable[Address],
+	sections: tuple[Span, ...],
+	machine: Machine,
+) -> frozenset[Address]:
+	"""Where the image has no code, and every symbol there is declared to never return.
+
+	A name that DWARF also gives a function that may return doesn't count.
+	"""
+	if dwarf is None or symtab is None:
+		return frozenset()
+	external = tuple(filter(_is_external_function, every_die(dwarf)))
+	names = frozenset(map(die_name, filter(noreturn, external))) - frozenset(
+		die_name(die) for die in external if not noreturn(die)
+	)
+
+	def starts(symbols: Iterable[Symbol]) -> frozenset[Address]:
+		return frozenset(_code_start(Address(symbol["st_value"]), machine) for symbol in symbols)
+
+	def promised(symbol: Symbol) -> bool:
+		return symbol.name in names and symbol["st_info"]["bind"] != "STB_LOCAL"
+
+	defined = tuple(symbol for symbol in symtab.iter_symbols() if symbol["st_shndx"] != "SHN_UNDEF")
+	return frozenset(
+		start
+		for start in starts(filter(promised, defined))
+		- starts(filterfalse(promised, defined))
+		- frozenset(_code_start(address, machine) for address in functions)
+		if not any(start in section for section in sections)
+	)
+
+
+def _is_external_function(die: DIE) -> bool:
+	return die.tag == "DW_TAG_subprogram" and "DW_AT_external" in die.attributes
 
 
 def noreturn(die: DIE) -> bool:

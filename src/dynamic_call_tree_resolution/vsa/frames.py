@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from functools import cache, partial
+from functools import cache, partial, reduce
 from itertools import accumulate
 from typing import TYPE_CHECKING, assert_never
 
@@ -90,7 +90,7 @@ class CodeMeasure(Struct):
 	own: Callable[[Address], _Own | None]
 
 
-def code_measure(program: Program) -> CodeMeasure:
+def code_measure(program: Program, falls: Mapping[Address, Address]) -> CodeMeasure:
 	match program.machine:
 		case Machine.EM_ARM:
 			return CodeMeasure(
@@ -101,6 +101,7 @@ def code_measure(program: Program) -> CodeMeasure:
 						disassemblers(program.arm_core),
 						context_for(program, NO_WRITES),
 						functions_by_start(program),
+						falls,
 					)
 				)
 			)
@@ -172,6 +173,7 @@ def _own(
 	decoders: Mapping[InstructionSet, Cs],
 	context: Context,
 	functions: Mapping[Address, Function],
+	falls: Mapping[Address, Address],
 	start: Address,
 ) -> _Own | None:
 	match (
@@ -187,28 +189,68 @@ def _own(
 		case None:
 			return None
 		case FunctionGraph(blocks=blocks):
-			return _measured_blocks(program, context, blocks, functions.keys())
+			return _measured_blocks(program, context, blocks, falls.get(start), functions.keys())
 		case _ as unreachable:
 			assert_never(unreachable)
 
 
 def _measured_blocks(
-	program: Program, context: Context, blocks: tuple[Block, ...], starts: AbstractSet[Address]
+	program: Program,
+	context: Context,
+	blocks: tuple[Block, ...],
+	falls: Address | None,
+	starts: AbstractSet[Address],
 ) -> _Own | None:
 	instructions = tuple(every_instruction(blocks))
 	addresses = frozenset(instruction.address for instruction in instructions)
+	if any(_lost(_exit(program, instruction, addresses, starts)) for instruction in instructions):
+		return None
+	states = block_states(context, blocks, top_seed(program.machine)).in_states
+	leaving = _fall(context, blocks[-1], states, falls, starts)
 	return (
 		None
-		if any(
-			_lost(_exit(program, instruction, addresses, starts)) for instruction in instructions
-		)
+		if leaving is not None and _lost(leaving.exit)
 		else _measured(
-			program,
-			_steps(
-				context, blocks, block_states(context, blocks, top_seed(program.machine)).in_states
+			(
+				*(
+					_Point(
+						step.state.sp_offsets.get(SP_REGISTERS[program.machine][0]),
+						_exit(program, step.instruction, addresses, starts),
+					)
+					for step in _steps(context, blocks, states)
+				),
+				*((leaving,) if leaving is not None else ()),
+			)
+		)
+	)
+
+
+class _Point(Struct):
+	"""Where control is, and where it leaves the function to from there."""
+
+	offsets: frozenset[int] | None
+	"""Of the stack pointer, from its entry value."""
+	exit: _Exit
+
+
+def _fall(
+	context: Context,
+	block: Block,
+	states: Mapping[Address, State],
+	falls: Address | None,
+	starts: AbstractSet[Address],
+) -> _Point | None:
+	state = states.get(block.start)
+	return (
+		None
+		if falls is None
+		else _Point(None, _Lost())
+		if state is None
+		else _Point(
+			reduce(partial(transfer, context), block.instructions, state).sp_offsets.get(
+				SP_REGISTERS[context.program.machine][0]
 			),
-			addresses,
-			starts,
+			_Callee(start=falls) if falls in starts else _Lost(),
 		)
 	)
 
@@ -239,20 +281,14 @@ def _block_steps(
 	)
 
 
-def _measured(
-	program: Program,
-	steps: tuple[_Step, ...],
-	addresses: frozenset[int],
-	starts: AbstractSet[Address],
-) -> _Own | None:
-	offsets = tuple(step.state.sp_offsets.get(SP_REGISTERS[program.machine][0]) for step in steps)
-	exits = tuple(_exit(program, step.instruction, addresses, starts) for step in steps)
-	calls = (_direct_call(offset, exit_) for offset, exit_ in zip(offsets, exits, strict=True))
+def _measured(points: tuple[_Point, ...]) -> _Own | None:
+	offsets = tuple(point.offsets for point in points)
+	calls = (_direct_call(point.offsets, point.exit) for point in points)
 	return (
 		_Own(
 			depth=max((_depth(offset) for offset in offsets if offset is not None), default=0),
 			calls=tuple(call for call in calls if call is not None),
-			register_calls=sum(map(_through_register, exits)),
+			register_calls=sum(_through_register(point.exit) for point in points),
 		)
 		if None not in offsets
 		else None
