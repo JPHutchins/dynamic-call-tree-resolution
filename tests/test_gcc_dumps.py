@@ -288,9 +288,9 @@ def test_an_object_with_rela_relocations_names_its_types_through_them(tmp_path: 
 		host_cc("-c", "-O2", "-g", str(FIXTURES / "gcc_dumps.c"), "-o", str(tmp_path / "x.o")),
 		check=True,
 	)
-	types = unit_types(tmp_path / "x.o")
+	types = unit_types(tmp_path / "x.o", ())
 	assert (
-		{"put_char", "install"} <= types.functions,
+		{"put_char", "install"} <= types.functions.keys(),
 		{"struct api", "struct driver"} <= types.layouts.keys(),
 	) == (True, True)
 
@@ -349,7 +349,7 @@ def _one_gap(_build_directory: Path, _root: Path) -> DumpDescriptors:
 
 
 _NO_TYPES: Final = UnitTypes(
-	layouts={}, typedefs={}, variables={}, functions=frozenset({"g"}), statics={}
+	layouts={}, typedefs={}, variables={}, functions={"g": frozenset({"g"})}, symbols={}, statics={}
 )
 _ANONYMOUS_TYPES: Final = UnitTypes(
 	layouts={
@@ -382,7 +382,8 @@ _ANONYMOUS_TYPES: Final = UnitTypes(
 	},
 	typedefs={"outer_t": Record(name="struct outer", key="struct outer")},
 	variables={"counter": "int"},
-	functions=frozenset({"g"}),
+	functions={"g": frozenset({"g"})},
+	symbols={},
 	statics={},
 )
 
@@ -396,7 +397,8 @@ _TAGGED_TYPES: Final = UnitTypes(
 	layouts={"struct foo": _CALLBACK_LAYOUT, "struct bar": _CALLBACK_LAYOUT},
 	typedefs={"foo": Record(name="struct foo_impl", key="struct foo_impl")},
 	variables={},
-	functions=frozenset({"g"}),
+	functions={"g": frozenset({"g"})},
+	symbols={},
 	statics={},
 )
 """``struct foo`` is both a tag and a typedef of another record, which a dump prints alike."""
@@ -593,7 +595,8 @@ _WRITE_TYPES: Final = UnitTypes(
 	},
 	typedefs={},
 	variables={"counter": "int"},
-	functions=frozenset({"g"}),
+	functions={"g": frozenset({"g"})},
+	symbols={},
 	statics={},
 )
 

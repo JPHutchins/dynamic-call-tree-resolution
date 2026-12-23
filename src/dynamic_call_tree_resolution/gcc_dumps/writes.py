@@ -31,7 +31,9 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	ASSIGNMENT,
 	CALL,
 	CV_QUALIFIER,
+	file_scope_symbol,
 	function_scope,
+	function_symbol,
 	hides_variable,
 	indexed_array,
 	is_ssa,
@@ -142,7 +144,7 @@ def unit_writes(
 	root: Path,
 	dumped: frozenset[str],
 ) -> Iterator[WriteOrPass]:
-	"""Every function's writes, with ``dumped`` the functions some dump of the build defines."""
+	"""Every function's writes, with ``dumped`` the symbols that only a dumped function can have."""
 	return flatmap(partial(_function_writes, unit, types, root, dumped), functions)
 
 
@@ -226,9 +228,10 @@ def _stored(scope: Scope, at: Located, target: str) -> tuple[WriteRecord, ...]:
 def _called(
 	scope: Scope, dumped: frozenset[str], at: Located, callee: str, arguments: tuple[str, ...]
 ) -> tuple[WriteOrPass, ...]:
-	"""A builtin's writes through its arguments, and the pointers a call hands code without a dump."""
+	"""A builtin's writes through its arguments, and the pointers a call may hand undumped code."""
+	symbol = function_symbol(scope, callee)
 	indirect = is_ssa(scope, callee) and callee not in scope.types.functions
-	handed = indirect or (callee not in dumped and _BUILTIN.match(callee) is None)
+	handed = (symbol not in dumped or is_ssa(scope, callee)) and _BUILTIN.match(callee) is None
 	return (
 		*(
 			WriteRecord(at=at, target=_pointed(scope, arguments[index]))
@@ -237,7 +240,7 @@ def _called(
 		*(
 			PassRecord(
 				at=at,
-				callee=INDIRECT if indirect else callee,
+				callee=INDIRECT if indirect else symbol or callee,
 				argument=index,
 				target=_pointed(scope, argument),
 			)
@@ -472,11 +475,13 @@ def pointee(scope: Scope, declared: str | None) -> NamedRecord | None:
 def _object(scope: Scope, name: str) -> WriteTarget:
 	"""A named object: a file-scope or function-scope static variable, or a local or parameter."""
 	if name not in scope.function.parameters and name not in scope.function.declarations:
-		return Variable(symbol=name)
+		return Variable(symbol=file_scope_symbol(scope, name))
 	return unanimous(
 		chain(
 			(_held(scope, name, declared) for declared in local_types(scope, name)),
-			(Variable(symbol=name),) if hides_variable(scope, name) else (),
+			(Variable(symbol=file_scope_symbol(scope, name)),)
+			if hides_variable(scope, name)
+			else (),
 		),
 		Unknown(),
 	)

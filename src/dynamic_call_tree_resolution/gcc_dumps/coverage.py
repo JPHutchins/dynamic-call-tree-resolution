@@ -15,7 +15,7 @@ from elftools.elf.sections import SymbolTableSection
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import flatmap
-from dynamic_call_tree_resolution.gcc_dumps.names import table_symbols
+from dynamic_call_tree_resolution.gcc_dumps.symbols import table_symbols
 from dynamic_call_tree_resolution.loader.relocations import reference_types
 from dynamic_call_tree_resolution.loader.sections import (
 	SHF_EXECINSTR,
@@ -36,13 +36,22 @@ if TYPE_CHECKING:
 _LINK_TIME_CODE: Final = ".gnu.lto_"
 
 
+class DefinedFunction(Struct):
+	"""A function an object defines, by the names of the symbols at its address."""
+
+	names: frozenset[str]
+	strong: frozenset[str]
+	"""Those that no other unit's symbol can replace in the link."""
+	local: frozenset[str]
+
+
 class ParsedUnit(Struct):
 	"""A unit, with the functions of its alias dump and those its object defines."""
 
 	dumped: DumpedUnit
 	functions: tuple[DumpFunction, ...]
-	defined: tuple[frozenset[str], ...]
-	"""Each function as the names of its aliases; none for a unit the build never compiled."""
+	defined: tuple[DefinedFunction, ...]
+	"""None for a unit the build never compiled."""
 
 
 class MissingObject(Struct):
@@ -73,6 +82,7 @@ class _FunctionSymbol(Struct, order=True):
 
 	at: _SymbolAddress
 	name: str
+	binding: str
 
 
 def check_functions(units: tuple[ParsedUnit, ...]) -> None:
@@ -116,6 +126,92 @@ def check_code(units: tuple[ParsedUnit, ...]) -> None:
 		)
 
 
+def uncovered(units: BuildUnits, dumped: frozenset[str]) -> Iterator[Uncovered]:
+	"""The units that may store what no dump shows."""
+	return chain(
+		(MissingObject(unit.unit) for unit in units.c if not unit.object.exists()),
+		(MissingObject(unit.unit) for unit in units.assembly if not unit.object.exists()),
+		flatmap(partial(_taken_functions, dumped), units.assembly),
+	)
+
+
+def dumped_names(unit: ParsedUnit) -> Iterator[str]:
+	return flatmap(_every_name, _dumped_functions(unit))
+
+
+def linked_names(unit: ParsedUnit) -> Iterator[str]:
+	"""The names by which any unit surely calls one of this unit's functions.
+
+	The link may put another function in place of a weak one.
+	"""
+	return flatmap(_strong_names, _dumped_functions(unit))
+
+
+def local_names(unit: ParsedUnit) -> Iterator[str]:
+	"""The names by which only this unit calls one of its functions."""
+	return flatmap(_local_names, _dumped_functions(unit))
+
+
+def defined_functions(object_path: Path) -> tuple[DefinedFunction, ...]:
+	"""The functions an object defines."""
+	with object_path.open("rb") as stream:
+		return tuple(
+			_defined_function(tuple(group))
+			for _, group in groupby(
+				sorted(
+					_FunctionSymbol(
+						at=_SymbolAddress(
+							section=str(symbol["st_shndx"]), address=symbol["st_value"]
+						),
+						name=symbol.name,
+						binding=symbol["st_info"]["bind"],
+					)
+					for symbol in table_symbols(elf_symbol_table(ELFFile(stream)))
+					if symbol["st_info"]["type"] == "STT_FUNC" and symbol["st_shndx"] != "SHN_UNDEF"
+				),
+				key=_symbol_address,
+			)
+		)
+
+
+def _undumped(unit: ParsedUnit) -> Iterator[str]:
+	symbols = _dumped_symbols(unit)
+	return (
+		f"{min(function.names)} of {unit.dumped.unit}"
+		for function in unit.defined
+		if function.names.isdisjoint(symbols)
+	)
+
+
+def _stale(unit: ParsedUnit) -> Iterator[str]:
+	return (
+		f"{function.symbol} of {unit.dumped.unit}"
+		for function in unit.functions
+		if not any(function.symbol in defined.names for defined in unit.defined)
+	)
+
+
+def _dumped_symbols(unit: ParsedUnit) -> frozenset[str]:
+	return frozenset(function.symbol for function in unit.functions)
+
+
+def _dumped_functions(unit: ParsedUnit) -> Iterator[DefinedFunction]:
+	symbols = _dumped_symbols(unit)
+	return (function for function in unit.defined if not function.names.isdisjoint(symbols))
+
+
+def _every_name(function: DefinedFunction) -> frozenset[str]:
+	return function.names
+
+
+def _strong_names(function: DefinedFunction) -> frozenset[str]:
+	return function.strong
+
+
+def _local_names(function: DefinedFunction) -> frozenset[str]:
+	return function.local
+
+
 def _has_code(object_path: Path) -> bool:
 	with object_path.open("rb") as stream:
 		elf = ELFFile(stream)
@@ -141,15 +237,6 @@ def _object_bytes(elf: ELFFile, section: int) -> int:
 def _is_code(section: Section) -> bool:
 	return section.header.sh_size > 0 and (
 		_executable(section) or section.name.startswith(_LINK_TIME_CODE)
-	)
-
-
-def uncovered(units: BuildUnits, dumped: frozenset[str]) -> Iterator[Uncovered]:
-	"""The units that may store what no dump shows."""
-	return chain(
-		(MissingObject(unit.unit) for unit in units.c if not unit.object.exists()),
-		(MissingObject(unit.unit) for unit in units.assembly if not unit.object.exists()),
-		flatmap(partial(_taken_functions, dumped), units.assembly),
 	)
 
 
@@ -180,18 +267,6 @@ def _taken_symbols(object_path: Path) -> frozenset[str]:
 		)
 
 
-def _data_sections(elf: ELFFile) -> frozenset[int]:
-	"""The sections whose mapping symbols mark only data, as a vector table's do."""
-	markers = mapping_markers(elf_symbol_table(elf))
-	return frozenset(marker.section for marker in markers) - frozenset(
-		marker.section for marker in markers if marker.kind != "d"
-	)
-
-
-def _executable(section: Section | None) -> bool:
-	return section is not None and bool(section.header.sh_flags & SHF_EXECINSTR)
-
-
 def _referred_symbols(
 	elf: ELFFile, calls: frozenset[int], section: RelocationSection
 ) -> Iterable[str]:
@@ -211,49 +286,24 @@ def _referred_symbols(
 	)
 
 
-def _undumped(unit: ParsedUnit) -> Iterator[str]:
-	symbols = frozenset(function.symbol for function in unit.functions)
-	return (
-		f"{min(aliases)} of {unit.dumped.unit}"
-		for aliases in unit.defined
-		if aliases.isdisjoint(symbols)
+def _data_sections(elf: ELFFile) -> frozenset[int]:
+	"""The sections whose mapping symbols mark only data, as a vector table's do."""
+	markers = mapping_markers(elf_symbol_table(elf))
+	return frozenset(marker.section for marker in markers) - frozenset(
+		marker.section for marker in markers if marker.kind != "d"
 	)
 
 
-def _stale(unit: ParsedUnit) -> Iterator[str]:
-	return (
-		f"{function.symbol} of {unit.dumped.unit}"
-		for function in unit.functions
-		if not any(function.symbol in aliases for aliases in unit.defined)
+def _executable(section: Section | None) -> bool:
+	return section is not None and bool(section.header.sh_flags & SHF_EXECINSTR)
+
+
+def _defined_function(symbols: tuple[_FunctionSymbol, ...]) -> DefinedFunction:
+	return DefinedFunction(
+		names=frozenset(symbol.name for symbol in symbols),
+		strong=frozenset(symbol.name for symbol in symbols if symbol.binding == "STB_GLOBAL"),
+		local=frozenset(symbol.name for symbol in symbols if symbol.binding == "STB_LOCAL"),
 	)
-
-
-def dumped_names(unit: ParsedUnit) -> Iterator[str]:
-	symbols = frozenset(function.symbol for function in unit.functions)
-	return chain.from_iterable(
-		aliases for aliases in chain(unit.defined, (symbols,)) if not aliases.isdisjoint(symbols)
-	)
-
-
-def defined_functions(object_path: Path) -> tuple[frozenset[str], ...]:
-	"""The functions an object defines, each as the names of the symbols at its address."""
-	with object_path.open("rb") as stream:
-		return tuple(
-			frozenset(symbol.name for symbol in group)
-			for _, group in groupby(
-				sorted(
-					_FunctionSymbol(
-						at=_SymbolAddress(
-							section=str(symbol["st_shndx"]), address=symbol["st_value"]
-						),
-						name=symbol.name,
-					)
-					for symbol in table_symbols(elf_symbol_table(ELFFile(stream)))
-					if symbol["st_info"]["type"] == "STT_FUNC" and symbol["st_shndx"] != "SHN_UNDEF"
-				),
-				key=_symbol_address,
-			)
-		)
 
 
 def _symbol_address(symbol: _FunctionSymbol) -> _SymbolAddress:

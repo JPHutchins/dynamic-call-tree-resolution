@@ -30,7 +30,9 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	NAMED_SSA,
 	Scope,
 	array_name,
+	file_scope_symbol,
 	function_scope,
+	function_symbol,
 	hides_variable,
 	is_certain,
 	is_ssa,
@@ -190,7 +192,7 @@ def _store(scope: Scope, at: Located, target: str, value: str) -> tuple[DumpReco
 			StoreRecord(at=at, place=Variable(symbol=symbol), value=_describe(scope, value))
 			for symbol in sorted(
 				{variable_symbol(scope, target)}
-				| ({target} if hides_variable(scope, target) else set())
+				| ({file_scope_symbol(scope, target)} if hides_variable(scope, target) else set())
 			)
 		)
 		if is_variable(scope, target) and _may_be_code(scope, target)
@@ -200,13 +202,14 @@ def _store(scope: Scope, at: Located, target: str, value: str) -> tuple[DumpReco
 
 def _describe(scope: Scope, value: str) -> Descriptor:
 	named = NAMED_SSA.match(value)
+	symbol = function_symbol(scope, value)
 	source = scope.definitions.get(value)
 	if value in ("0B", "0"):
 		return Null()
 	if named is not None and named.group(2) and named.group(1) in scope.function.parameters:
 		return Parameter(name=named.group(1))
-	if value in scope.types.functions and possible_types(scope, value) == frozenset((None,)):
-		return Function(symbol=value)
+	if symbol is not None and possible_types(scope, value) == frozenset((None,)):
+		return Function(symbol=symbol)
 	if source is not None and _OPERATION.search(source) is None:
 		return _loaded(scope, value, source)
 	return _other(scope, value)

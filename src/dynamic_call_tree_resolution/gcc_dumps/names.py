@@ -5,15 +5,23 @@
 
 from __future__ import annotations
 
-import re
 from enum import IntEnum
-from itertools import groupby
+from functools import partial
 from typing import TYPE_CHECKING, Final
 
 from elftools.elf.elffile import ELFFile
 from salix import Struct, replace
 
 from dynamic_call_tree_resolution.composition import flatmap, merged
+from dynamic_call_tree_resolution.gcc_dumps.symbols import (
+	NamedSymbol,
+	c_name,
+	function_symbols,
+	grouped_symbols,
+	label_name,
+	object_variables,
+	variable_symbol_at,
+)
 from dynamic_call_tree_resolution.gcc_dumps.typedefs import (
 	Ambiguous,
 	Record,
@@ -27,22 +35,21 @@ from dynamic_call_tree_resolution.loader.layouts import (
 	layout_name,
 	structure_layouts,
 )
-from dynamic_call_tree_resolution.loader.sections import elf_symbol_table
 from dynamic_call_tree_resolution.model import FUNCTION_POINTER
 
 if TYPE_CHECKING:
-	from collections.abc import Iterable, Iterator, Mapping
+	from collections.abc import Iterable, Mapping
 	from pathlib import Path
 
 	from elftools.dwarf.die import DIE
 	from elftools.dwarf.dwarfinfo import DWARFInfo
-	from elftools.elf.sections import Symbol, SymbolTableSection
 
+	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction
+	from dynamic_call_tree_resolution.gcc_dumps.symbols import ObjectVariables
 	from dynamic_call_tree_resolution.gcc_dumps.typedefs import NamedRecord
 	from dynamic_call_tree_resolution.gcc_dumps.unnamed import Place, SharedName, UnnamedRecord
 	from dynamic_call_tree_resolution.model import StructureLayout
 
-_NUMBERED: Final = re.compile(r"^([A-Za-z_]\w*)\.\d+$")
 _SPLIT: Final = frozenset({"DW_AT_dwo_name", "DW_AT_GNU_dwo_name"})
 
 
@@ -65,7 +72,10 @@ class UnitTypes(Struct):
 	"""Each typedef of a structure or union, by the typedef's name."""
 	variables: Mapping[str, str]
 	"""Each file-scope variable's type, as ``DataObject.type_name`` names it."""
-	functions: frozenset[str]
+	functions: Mapping[str, frozenset[str]]
+	"""The symbols each function name may stand for: with one, the name is certain."""
+	symbols: Mapping[str, str]
+	"""Each file-scope variable's symbol."""
 	statics: Mapping[str, str]
 	"""The symbol of each function-scope static whose name no other one in the unit shares."""
 	ambiguous: frozenset[str] = frozenset()
@@ -75,15 +85,8 @@ class UnitTypes(Struct):
 	unnamed: UnitRecords = UnitRecords()
 
 
-class _NumberedSymbol(Struct, order=True):
-	"""A function-scope static's symbol, as GCC numbers it: ``hook.0`` for ``hook``."""
-
-	name: str
-	symbol: str
-
-
-def unit_types(object_path: Path) -> UnitTypes:
-	"""What one unit's object says about the types its dump names.
+def unit_types(object_path: Path, functions: Iterable[DumpFunction]) -> UnitTypes:
+	"""What one unit's object says about the names its dump uses.
 
 	Raises:
 		ValueError: when the object has no debug information to name its types, holds only a
@@ -100,24 +103,28 @@ def unit_types(object_path: Path) -> UnitTypes:
 		dies = tuple(every_die(dwarf))
 		_check_types(object_path, dies)
 		layouts = structure_layouts(dwarf)
+		located = object_variables(elf)
+		variables = tuple(die for die in dies if die.tag == "DW_TAG_variable")
+		outermost = frozenset(
+			die.offset
+			for die in flatmap(lambda unit: unit.get_top_DIE().iter_children(), dwarf.iter_CUs())
+		)
+		file_scope = tuple(
+			die
+			for die in variables
+			if die.offset in outermost or "DW_AT_declaration" in die.attributes
+		)
 		return UnitTypes(
 			layouts=layouts,
 			typedefs=record_typedefs(dies),
 			variables={
-				die_name(die): layout_name(die_type(die))
-				for die in reversed(
-					tuple(
-						flatmap(lambda unit: unit.get_top_DIE().iter_children(), dwarf.iter_CUs())
-					)
-				)
-				if die.tag == "DW_TAG_variable" and "DW_AT_name" in die.attributes
+				c_name(die): layout_name(die_type(die))
+				for die in reversed(file_scope)
+				if "DW_AT_name" in die.attributes
 			},
-			functions=frozenset(
-				die_name(die)
-				for die in dies
-				if die.tag == "DW_TAG_subprogram" and "DW_AT_name" in die.attributes
-			),
-			statics=_statics(elf_symbol_table(elf)),
+			functions=function_symbols(dies, functions),
+			symbols=_file_scope(file_scope, located),
+			statics=_statics((die for die in variables if die.offset not in outermost), located),
 			ambiguous=ambiguous_types(dies),
 			function_members=frozenset(map(die_name, filter(_function_pointer, dies))),
 			unnamed=unnamed_records(dwarf, dies, layouts),
@@ -186,35 +193,21 @@ def _check_types(object_path: Path, dies: Iterable[DIE]) -> None:
 		)
 
 
-def _statics(symtab: SymbolTableSection | None) -> Mapping[str, str]:
+def _file_scope(dies: Iterable[DIE], variables: ObjectVariables) -> Mapping[str, str]:
+	"""The symbol of each file-scope variable, by its name: a label can give it another one."""
+	symbols = grouped_symbols(flatmap(partial(_variable_symbols, variables), dies))
+	return {name: name if name in symbols[name] else min(symbols[name]) for name in symbols}
+
+
+def _statics(dies: Iterable[DIE], variables: ObjectVariables) -> Mapping[str, str]:
 	"""Each function-scope static's symbol, by its name: GCC numbers the symbol, ``hook.0``."""
-	return merged(
-		_unshared(group)
-		for _, group in groupby(sorted(_numbered_symbols(symtab)), key=_static_name)
+	symbols = grouped_symbols(flatmap(partial(_variable_symbols, variables), dies))
+	return {name: min(symbols[name]) for name in symbols if len(symbols[name]) == 1}
+
+
+def _variable_symbols(variables: ObjectVariables, die: DIE) -> Iterable[NamedSymbol]:
+	label = label_name(die)
+	return (
+		NamedSymbol(name=c_name(die), symbol=symbol)
+		for symbol in (variable_symbol_at(variables, die) if label is None else (label,))
 	)
-
-
-def _numbered_symbols(symtab: SymbolTableSection | None) -> Iterator[_NumberedSymbol]:
-	return flatmap(_numbered, filter(_local_object, table_symbols(symtab)))
-
-
-def _local_object(symbol: Symbol) -> bool:
-	return symbol["st_info"]["type"] == "STT_OBJECT" and symbol["st_info"]["bind"] == "STB_LOCAL"
-
-
-def _numbered(symbol: Symbol) -> tuple[_NumberedSymbol, ...]:
-	named = _NUMBERED.match(symbol.name)
-	return (_NumberedSymbol(name=named.group(1), symbol=symbol.name),) if named is not None else ()
-
-
-def _unshared(group: Iterable[_NumberedSymbol]) -> dict[str, str]:
-	numbered = tuple(group)
-	return {numbered[0].name: numbered[0].symbol} if len(numbered) == 1 else {}
-
-
-def _static_name(numbered: _NumberedSymbol) -> str:
-	return numbered.name
-
-
-def table_symbols(symtab: SymbolTableSection | None) -> Iterable[Symbol]:
-	return symtab.iter_symbols() if symtab is not None else ()

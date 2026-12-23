@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from typing import TYPE_CHECKING, Final
 
 import pytest
@@ -134,6 +135,96 @@ def test_a_call_through_a_local_is_not_through_a_static_of_its_name(tmp_path: Pa
 	}
 
 
+def test_a_label_is_read_before_dwarf_4_too(tmp_path: Path) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": "struct ops {\n\tvoid (*run)(void);\n\tint count;\n};\n"
+			'extern void three(void) __asm__("two");\nvoid two(void) __asm__("three");\n'
+			'void two(void) {\n\t__asm__ volatile("nop");\n}\n'
+			'extern int volatile here __asm__("here_symbol");\n'
+			f"void set(void);\nvoid set(void) {{\n\there = 1;\n}}\n{_INSTALL.format('struct ops')}"
+		},
+		"-gdwarf-3",
+		"-gstrict-dwarf",
+	) == {
+		"store\tinstall\tfield\tstruct ops\trun\tfunction\ttwo",
+		"write\tinstall\tfield\tstruct ops\tcount",
+		"write\tinstall\tfield\tstruct ops\trun",
+		"write\tset\tvariable\there_symbol",
+	}
+
+
+@pytest.mark.parametrize(
+	("label", "symbol"), [("", "a_lock"), (' __asm__("lock_symbol")', "lock_symbol")]
+)
+def test_a_variable_of_an_empty_type_is_not_the_next_one(
+	tmp_path: Path, label: str, symbol: str
+) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": "struct lock {};\nvoid use(struct lock *);\nvoid keep(int volatile *);\n"
+			f"static struct lock a_lock{label};\n"
+			'static int volatile first __asm__("first_symbol");\n'
+			'static int volatile second __asm__("second_symbol");\n'
+			"void set(void);\nvoid set(void) {\n\tuse(&a_lock);\n\tfirst = 1;\n\tsecond = 2;\n"
+			"\tkeep(&first);\n\tkeep(&second);\n}\n"
+		},
+	) == {
+		f"pass\tset\tuse\t0\tvariable\t{symbol}",
+		*(
+			line.format(name)
+			for name, line in product(
+				("first_symbol", "second_symbol"),
+				(
+					"pass\tset\tkeep\t0\tvariable\t{}",
+					"taken\tvariable\t{}",
+					"write\tset\tvariable\t{}",
+				),
+			)
+		),
+	}
+
+
+def test_a_variable_declared_in_a_function_is_stored_into(tmp_path: Path) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": f"{_THREE}void install(void);\nvoid install(void) {{\n"
+			"\textern void (*hook)(void);\n"
+			'\textern void (*labelled)(void) __asm__("symbol");\n'
+			"\thook = three;\n\tlabelled = three;\n}\n"
+		},
+	) == {
+		"store\tinstall\tvariable\thook\tfunction\tthree",
+		"store\tinstall\tvariable\tsymbol\tfunction\tthree",
+		"write\tinstall\tvariable\thook",
+		"write\tinstall\tvariable\tsymbol",
+	}
+
+
+def test_a_labelled_array_is_called_through_by_its_symbol(tmp_path: Path) -> None:
+	assert "site\tcall\tarray\ttable_symbol" in described_build(
+		tmp_path,
+		{
+			"a.c": 'extern void (*table[4])(void) __asm__("table_symbol");\n'
+			"void call(int i);\nvoid call(int i) {\n\ttable[i]();\n}\n"
+		},
+	)
+
+
+def test_a_call_through_an_array_that_a_parameter_may_be_is_through_neither(tmp_path: Path) -> None:
+	assert "site\tcall\tother\tvoid (*<Txxxx>) (void)" in described_build(
+		tmp_path,
+		{
+			"a.c": 'extern void (*table[4])(void) __asm__("table_symbol");\n'
+			"static inline void through(int i) {\n\ttable[i]();\n}\n"
+			"void call(int table);\nvoid call(int table) {\n\tthrough(table);\n}\n"
+		},
+	)
+
+
 @pytest.mark.parametrize(
 	("parameter", "body", "symbols"),
 	[
@@ -165,3 +256,35 @@ def test_a_parameter_hides_no_store_into_a_variable(
 	assert frozenset(line for line in described if line.startswith(("store", "gap"))) == {
 		f"store\tinstall\tvariable\t{symbol}\tfunction\tthree" for symbol in symbols
 	}
+
+
+def test_a_call_that_two_functions_of_one_name_may_answer_hands_its_pointers_on(
+	tmp_path: Path,
+) -> None:
+	declared = "struct ops {\n\tint count;\n};\nvoid take(struct ops *);\nint sink(int);\n"
+	described = described_build(
+		tmp_path,
+		{
+			"a.c": f"{declared}[[gnu::noinline]] static void cloned(int a, struct ops * p) {{\n"
+			"\tp->count = sink(a) + sink(a);\n}\n"
+			"void clones(struct ops * p);\nvoid clones(struct ops * p) {\n"
+			"\tcloned(7, p);\n\tcloned(7, p);\n\tcloned(9, p);\n\tcloned(9, p);\n}\n"
+			"void nested(struct ops * p);\nvoid nested(struct ops * p) {\n"
+			"\t[[gnu::noinline]] void take(struct ops * q) {\n\t\tq->count = 2;\n\t}\n\ttake(p);\n}\n"
+			"void other(struct ops * p);\nvoid other(struct ops * p) {\n\ttake(p);\n}\n",
+			"b.c": f"{declared}void take(struct ops * p) {{\n\tp->count = 3;\n}}\n",
+		},
+		"-fipa-cp-clone",
+		"--param=ipa-cp-eval-threshold=1",
+	)
+	assert frozenset(line for line in described if line.startswith("pass")) == {
+		"pass\tclones\tcloned.constprop\t0\trecord\tstruct ops",
+		"pass\tnested\ttake\t0\trecord\tstruct ops",
+		"pass\tother\ttake\t0\trecord\tstruct ops",
+	}
+	assert {
+		"write\tcloned.constprop.0\tfield\tstruct ops\tcount",
+		"write\tcloned.constprop.1\tfield\tstruct ops\tcount",
+		"write\ttake\tfield\tstruct ops\tcount",
+		"write\ttake.0\tfield\tstruct ops\tcount",
+	} <= described

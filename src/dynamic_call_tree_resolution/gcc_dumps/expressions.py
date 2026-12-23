@@ -246,7 +246,20 @@ def is_variable(scope: Scope, text: str) -> bool:
 
 def variable_symbol(scope: Scope, variable: str) -> str:
 	"""A variable's symbol: a function-scope static's is numbered, ``hook.0``."""
-	return scope.types.statics.get(variable, variable) if is_static(scope, variable) else variable
+	return (
+		scope.types.statics.get(variable, variable)
+		if is_static(scope, variable)
+		else file_scope_symbol(scope, variable)
+	)
+
+
+def file_scope_symbol(scope: Scope, variable: str) -> str:
+	return scope.types.symbols.get(variable, variable)
+
+
+def function_symbol(scope: Scope, name: str) -> str | None:
+	"""The symbol of the one function a name stands for, else None."""
+	return unanimous(scope.types.functions.get(name, ()), None)
 
 
 def is_ssa(scope: Scope, token: str) -> bool:

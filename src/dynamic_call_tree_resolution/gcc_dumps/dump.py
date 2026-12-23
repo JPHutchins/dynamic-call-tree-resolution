@@ -43,8 +43,10 @@ class _Declared(Struct):
 class DumpFunction(Struct):
 	"""One function of a dump."""
 
+	name: str
+	"""Its name in C, which a call prints: a clone's has a suffix, a nested function's does not."""
 	symbol: str
-	"""Its assembler name."""
+	"""Its assembler name, which GCC prints after a ``*`` when a label gives it."""
 	result: str
 	"""Its return type, which ``<retval>`` has."""
 	parameters: Mapping[str, str]
@@ -65,7 +67,7 @@ def dump_functions(text: str) -> tuple[DumpFunction, ...]:
 	...     "  int _2;\n\n  <bb 2> :\n  [a.c:3:9] # DEBUG BEGIN_STMT\n"
 	...     "  [a.c:3:9] _2 = [a.c:3:9] g_1(D) (x_3(D));\n  [a.c:4:1] return _2;\n}\n"
 	... )  # doctest: +NORMALIZE_WHITESPACE
-	(DumpFunction(symbol='f', result='int', parameters={'g': 'int (*) (int)', 'x': 'int'},
+	(DumpFunction(name='f', symbol='f', result='int', parameters={'g': 'int (*) (int)', 'x': 'int'},
 	              declarations={'_2': ('int',)},
 	              statements=(Statement(file='a.c', line=3, column=9, body='_2 = g_1(D) (x_3(D))'),
 	                          Statement(file='a.c', line=4, column=1, body='return _2')),
@@ -92,7 +94,8 @@ def _function(name: str, symbol: str, text: str) -> DumpFunction:
 	)
 	signature = next(line for line in reversed(lines[:opening]) if line)
 	return DumpFunction(
-		symbol=symbol,
+		name=name,
+		symbol=symbol.removeprefix("*"),
 		result=signature[: signature.index(f"{name} (")].strip(),
 		parameters=_parameters(name, signature),
 		declarations=_grouped(map(_declaration, declared)),

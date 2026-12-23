@@ -266,3 +266,81 @@ def test_a_file_scope_name_like_a_version_of_a_local_is_stored_into(tmp_path: Pa
 			"write\tinstall\ta.c\t11\t9\tvariable\thook_2",
 		}
 	) <= frozenset(lines)
+
+
+def test_a_name_with_a_label_is_recorded_by_its_symbol(tmp_path: Path) -> None:
+	assert _records(dumped_build(tmp_path / "build", FIXTURES / "labels.c"), FIXTURES) == (
+		"site\tcall\tlabels.c\t35\t2\tvariable\touter_symbol",
+		*(
+			f"{kind}\tinstall_symbol\tlabels.c\t{rest}"
+			for kind, rest in (
+				("store", "23\t13\tfield\tstruct ops\trun\tfunction\ttwo"),
+				("store", "24\t14\tfield\tstruct ops\trun\tfunction\tone"),
+				("store", "25\t13\tfield\tstruct ops\trun\tfunction\tthree_symbol"),
+				("store", "26\t8\tvariable\touter_symbol\tfunction\tthree_symbol"),
+				("pass", "29\t2\ttaken\t0\tvariable\tplain_symbol"),
+				("pass", "30\t2\ttaken\t0\tvariable\tkept_symbol"),
+				("pass", "31\t2\tsink_symbol\t0\trecord\tstruct ops"),
+				("write", "23\t13\tfield\tstruct ops\trun"),
+				("write", "24\t14\tfield\tstruct ops\trun"),
+				("write", "25\t13\tfield\tstruct ops\trun"),
+				("write", "26\t8\tvariable\touter_symbol"),
+				("write", "27\t8\tvariable\tplain_symbol"),
+				("write", "28\t7\tvariable\tkept_symbol"),
+			)
+		),
+		"taken\tvariable\tkept_symbol",
+		"taken\tvariable\tplain_symbol",
+	)
+
+
+def test_a_function_name_with_two_meanings_is_no_known_function(tmp_path: Path) -> None:
+	source = written_source(
+		tmp_path,
+		"a.c",
+		"struct ops {\n\tvoid (*run)(void);\n};\n"
+		'void three(void);\nvoid three(void) {\n\t__asm__ volatile("nop");\n}\n'
+		"void install(struct ops * p);\nvoid install(struct ops * p) {\n\tp->run = three;\n}\n"
+		"void other(void);\nvoid other(void) {\n"
+		'\t__attribute__((noinline)) void three(void) {\n\t\t__asm__ volatile("nop");\n\t}\n'
+		"\tthree();\n}\n",
+	)
+	assert _records(dumped_build(tmp_path / "build", source), tmp_path)[:1] == (
+		"store\tinstall\ta.c\t10\t9\tfield\tstruct ops\trun\tother\t<unknown>",
+	)
+
+
+def test_a_call_hands_nothing_on_only_when_its_callee_is_surely_dumped(tmp_path: Path) -> None:
+	declared = (
+		"struct ops {\n\tint count;\n};\n"
+		"void strong(struct ops *);\nvoid weak(struct ops *);\nvoid hidden(struct ops *);\n"
+	)
+	caller = written_source(
+		tmp_path,
+		"caller.c",
+		f'{declared}void labelled(struct ops *) __asm__("strong");\n'
+		'void renamed(struct ops *) __asm__("elsewhere");\nvoid sink(int, struct ops *);\n'
+		"[[gnu::noinline]] static void cloned(int a, struct ops * p) {\n"
+		"\tsink(a, p);\n\tsink(a, p);\n}\n"
+		"void call(struct ops * p);\nvoid call(struct ops * p) {\n"
+		"\tstrong(p);\n\tweak(p);\n\thidden(p);\n\tlabelled(p);\n\trenamed(p);\n"
+		"\tcloned(7, p);\n\tcloned(7, p);\n}\n",
+	)
+	callee = written_source(
+		tmp_path,
+		"callee.c",
+		f"{declared.replace('void hidden', 'static void hidden')}"
+		"void renamed(struct ops * p);\n"
+		"void strong(struct ops * p) {\n\tp->count = 1;\n\thidden(p);\n}\n"
+		"[[gnu::weak]] void weak(struct ops * p) {\n\tp->count = 2;\n}\n"
+		"[[gnu::noinline]] static void hidden(struct ops * p) {\n\tp->count = 3;\n}\n"
+		"void renamed(struct ops * p) {\n\tp->count = 4;\n}\n",
+	)
+	records = _records(dumped_build(tmp_path / "build", caller, callee), tmp_path)
+	assert sorted(line.split("\t")[5] for line in records if line.startswith("pass")) == [
+		"elsewhere",
+		"hidden",
+		"sink",
+		"sink",
+		"weak",
+	]

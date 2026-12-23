@@ -17,6 +17,8 @@ from dynamic_call_tree_resolution.gcc_dumps.coverage import (
 	check_functions,
 	defined_functions,
 	dumped_names,
+	linked_names,
+	local_names,
 	uncovered,
 )
 from dynamic_call_tree_resolution.gcc_dumps.dump import dump_functions
@@ -87,8 +89,9 @@ def dump_descriptors(build_directory: Path, root: Path) -> DumpDescriptors:
 	check_functions(units)
 	check_code(units)
 	dumped = Pipeline(units).then(partial(flatmap, dumped_names)).then(frozenset).value
+	linked = Pipeline(units).then(partial(flatmap, linked_names)).then(frozenset).value
 	described = tuple(
-		_TypedUnit(parsed=unit, types=unit_types(unit.dumped.object))
+		_TypedUnit(parsed=unit, types=unit_types(unit.dumped.object, unit.functions))
 		for unit in units
 		if unit.dumped.dump is not None
 	)
@@ -111,7 +114,7 @@ def dump_descriptors(build_directory: Path, root: Path) -> DumpDescriptors:
 		writes=(
 			*sorted(
 				write_line(record)
-				for record in flatmap(partial(_typed_writes, root, dumped), typed)
+				for record in flatmap(partial(_typed_writes, root, linked), typed)
 			),
 			*sorted({taken_line(target) for target in flatmap(_typed_taken, typed)}),
 			EVERY_STORE,
@@ -125,8 +128,14 @@ def _typed_records(root: Path, unit: _TypedUnit) -> tuple[DumpRecord, ...]:
 	return unit_records(unit.parsed.dumped.unit, unit.parsed.functions, unit.types, root)
 
 
-def _typed_writes(root: Path, dumped: frozenset[str], unit: _TypedUnit) -> Iterator[WriteOrPass]:
-	return unit_writes(unit.parsed.dumped.unit, unit.parsed.functions, unit.types, root, dumped)
+def _typed_writes(root: Path, linked: frozenset[str], unit: _TypedUnit) -> Iterator[WriteOrPass]:
+	return unit_writes(
+		unit.parsed.dumped.unit,
+		unit.parsed.functions,
+		unit.types,
+		root,
+		linked.union(local_names(unit.parsed)),
+	)
 
 
 def _typed_taken(unit: _TypedUnit) -> Iterator[WriteTarget]:
