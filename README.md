@@ -172,10 +172,10 @@ poll_state_thread: unbounded, at least 428 bytes (unmeasured: 6, unresolved: 1)
 
 ```console
 $ dctr stack $DCTR_FIXTURES/counter-su --elf $DCTR_FIXTURES/counter-su/zephyr/zephyr.exe
-resolved slots: 146 | indirect call sites: 83 | not in the image: 286 | membership: names | rtos: zephyr
-cmd_prompt_off: unbounded, at least 6160 bytes (recursion: 234, unmeasured: 149)
+resolved slots: 146 | indirect call sites: 83 | not in the image: 287 | membership: names | rtos: zephyr
+cmd_prompt_off: unbounded, at least 6160 bytes (recursion: 229, unmeasured: 153)
 ...
-poll_state_thread: unbounded, at least 5952 bytes (recursion: 234, unmeasured: 149)
+poll_state_thread: unbounded, at least 5952 bytes (recursion: 229, unmeasured: 153)
 ...
 ```
 
@@ -197,8 +197,8 @@ hwtimer_set_tick_one_shot +0 = 428 bytes via static (unmeasured)
 
 ```console
 $ dctr stack $DCTR_FIXTURES/counter-su --elf $DCTR_FIXTURES/counter-su/zephyr/zephyr.exe --path poll_state_thread
-resolved slots: 146 | indirect call sites: 83 | not in the image: 286 | membership: names | rtos: zephyr
-poll_state_thread: unbounded, at least 5952 bytes (recursion: 234, unmeasured: 149)
+resolved slots: 146 | indirect call sites: 83 | not in the image: 287 | membership: names | rtos: zephyr
+poll_state_thread: unbounded, at least 5952 bytes (recursion: 229, unmeasured: 153)
 poll_state_thread +80 = 80 bytes (recursion)
 _init +0 = 80 bytes via indirect: fallback (recursion, unmeasured)
 bg_thread_main +80 = 160 bytes via indirect: fallback (recursion)

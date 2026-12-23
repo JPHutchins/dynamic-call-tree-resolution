@@ -15,6 +15,7 @@ from dynamic_call_tree_resolution.structs import replace_as_given
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
+	from dynamic_call_tree_resolution.loader import definitions
 	from dynamic_call_tree_resolution.span import Span
 	from dynamic_call_tree_resolution.vsa.lattice import ValueSet
 
@@ -262,14 +263,6 @@ class LineSpan(Struct):
 	location: SourceLocation
 
 
-class Declaration(Struct, order=True):
-	"""A function's declaration, within the compilation unit that defines it."""
-
-	unit: str
-	"""The unit's source, as DWARF names it."""
-	location: SourceLocation
-
-
 class Section(Struct):
 	"""One allocated section of the image, as linked."""
 
@@ -300,8 +293,18 @@ class Program(Struct):
 	"""The references into allocated sections that the linker kept; none without ``--emit-relocs``."""
 	inlined: Mapping[str, tuple[Span, ...]] = {}
 	"""The code spans of each function's inlined copies, from DWARF."""
-	declarations: Mapping[Address, Declaration] = {}
-	"""Each function's declaration, by where its code starts; a clone has its origin's."""
+	declarations: Mapping[Address, tuple[definitions.Declaration, ...]] = {}
+	"""Each function's declaration, by where its code starts, in every unit whose copy it may be; a
+	clone has its origin's."""
+	line_declarations: Mapping[Address, frozenset[definitions.Declaration]] = {}
+	"""Every place the line table gives the start of a function without a declaration, as of one
+	GCC folded."""
+	units: frozenset[definitions.CompilationUnit] = frozenset()
+	function_symbols: Mapping[str, frozenset[definitions.FunctionSymbol]] = {}
+	external_names: Mapping[str, frozenset[Address]] = {}
+	"""The functions other units could call by each name when they were compiled."""
+	dropped: frozenset[definitions.Declaration] = frozenset()
+	"""The functions that the linker discarded."""
 	never_returns: frozenset[Address] = frozenset()
 	"""Where each function DWARF declares never returns starts, with or without code in the image."""
 	noreturn_inlines: tuple[tuple[Span, ...], ...] = ()

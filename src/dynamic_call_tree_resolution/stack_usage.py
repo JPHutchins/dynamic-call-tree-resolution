@@ -15,7 +15,6 @@ from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.model import SourceLocation
 
 if TYPE_CHECKING:
-	from collections.abc import Mapping
 	from pathlib import Path
 
 
@@ -65,29 +64,34 @@ def stack_usage_files(build_directory: Path) -> tuple[StackUsageFile, ...]:
 	)
 
 
-def stack_usage_locations(path: Path) -> Mapping[str, SourceLocation]:
-	return {
-		record.function: record.location
-		for record in map(_record_location, filter(None, path.read_text().splitlines()))
-	}
+class LocatedUsage(Struct):
+	"""A ``.su`` record, and where it says its function is declared."""
 
-
-class _RecordLocation(Struct):
-	"""Where a ``.su`` record says its function is declared."""
-
-	function: str
+	usage: StackUsage
 	location: SourceLocation
 
 
-def _record_location(line: str) -> _RecordLocation:
-	"""Where a ``.su`` record says its function is declared, with the function's name.
+def located_usages(file: StackUsageFile) -> tuple[LocatedUsage, ...]:
+	"""Each of a file's records at its place: one name may be of several functions."""
+	kept = frozenset(file.usages)
+	return tuple(
+		located
+		for located in map(_located_usage, filter(None, file.path.read_text().splitlines()))
+		if located.usage in kept
+	)
 
-	>>> _record_location("/src/kernel/sched.c:403:13:reschedule" + chr(9) + "0" + chr(9) + "static")
-	_RecordLocation(function='reschedule', location=SourceLocation(file='sched.c', line=403, column=13))
+
+def _located_usage(line: str) -> LocatedUsage:
+	"""A record with the place its line names.
+
+	>>> _located_usage("/src/kernel/sched.c:403:13:reschedule" + chr(9) + "0" + chr(9) + "static")
+	... # doctest: +NORMALIZE_WHITESPACE
+	LocatedUsage(usage=StackUsage(function='reschedule', bytes=0, bounded=True),
+	             location=SourceLocation(file='sched.c', line=403, column=13))
 	"""
 	location = _location(line.split("\t", maxsplit=1)[0])
-	return _RecordLocation(
-		function=location.function,
+	return LocatedUsage(
+		usage=_parse_record(line),
 		location=SourceLocation(
 			file=PurePosixPath(location.path).name, line=location.line, column=location.column
 		),

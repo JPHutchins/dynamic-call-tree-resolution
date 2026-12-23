@@ -5,13 +5,23 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from elftools.elf.elffile import ELFFile
 
-from dynamic_call_tree_resolution.loader.functions import (
-	codeless_never_returns,
+from dynamic_call_tree_resolution.loader.definitions import (
+	code_origins,
+	compilation_units,
 	declarations,
+	dropped,
+	external_names,
+	function_symbols,
+	undescribed_copy,
+)
+from dynamic_call_tree_resolution.loader.functions import (
+	code_start,
+	codeless_never_returns,
 	functions_from_dwarf,
 	functions_from_symtab,
 	labels,
@@ -53,6 +63,7 @@ from dynamic_call_tree_resolution.loader.sections import (
 )
 from dynamic_call_tree_resolution.loader.spans import (
 	inlined,
+	line_declarations,
 	noreturn_inlines,
 )
 from dynamic_call_tree_resolution.model import (
@@ -64,6 +75,7 @@ from dynamic_call_tree_resolution.model import (
 from dynamic_call_tree_resolution.span import Span
 
 if TYPE_CHECKING:
+	from collections.abc import Collection
 	from pathlib import Path
 	from typing import BinaryIO
 
@@ -98,14 +110,25 @@ def _load(stream: BinaryIO) -> Program:
 	)
 	machine = Machine(elf.header["e_machine"])
 	markers = mapping_markers(symtab)
+	data_objects = objects_from_symtab(symtab)
+	data_in_code = tuple(sorted(mapped_spans(elf, markers, "d")))
 	functions = merge_functions(functions_from_symtab(symtab), functions_from_dwarf(dwarf), machine)
+	symbols = function_symbols(symtab, machine)
+	external = external_names(dwarf, machine)
+	origins = code_origins(dwarf, symtab, external, machine)
+	declared = declarations(dwarf)
+	opened = line_declarations(
+		dwarf,
+		frozenset(symbol.start for symbol in chain.from_iterable(symbols.values()))
+		- frozenset(code_start(address, machine) for address in declared),
+	)
 	return Program(
 		byte_order=byte_order,
 		pointer_size=pointer_size,
 		machine=machine,
 		functions=functions,
 		objects=merge_objects(
-			objects_from_symtab(symtab),
+			data_objects,
 			objects_from_dwarf(dwarf, pointer_size, byte_order),
 			types_of_declarations(dwarf),
 		),
@@ -121,11 +144,26 @@ def _load(stream: BinaryIO) -> Program:
 			for section in sections.values()
 			if section.flags & SHF_ALLOC
 		},
-		data_in_code=tuple(sorted(mapped_spans(elf, markers, "d"))),
+		data_in_code=data_in_code,
 		arm_code=tuple(sorted(mapped_spans(elf, markers, "a"))),
 		link_references=link_references(elf, reference_types(machine)),
 		inlined=inlined(dwarf),
-		declarations=declarations(dwarf),
+		declarations={
+			address: (*copies, *undescribed_copy(origins, code_start(address, machine), copies))
+			for address, copies in declared.items()
+		},
+		line_declarations={
+			start: lines.union(undescribed_copy(origins, start, lines))
+			for start, lines in opened.items()
+		},
+		units=compilation_units(dwarf),
+		function_symbols=symbols,
+		external_names=external,
+		dropped=(
+			frozenset()
+			if _may_have_code_at_0(elf, {*data_objects, *(span.start for span in data_in_code)})
+			else dropped(dwarf)
+		),
 		never_returns=never_returns(dwarf, machine)
 		| codeless_never_returns(
 			dwarf,
@@ -165,4 +203,15 @@ def _load(stream: BinaryIO) -> Program:
 				and not section.header.sh_flags & SHF_TLS
 			)
 		),
+	)
+
+
+def _may_have_code_at_0(elf: ELFFile, data: Collection[Address]) -> bool:
+	"""Whether a function there would look like one that the linker discarded."""
+	return Address(0) not in data and any(
+		section.header.sh_addr == 0
+		and section.header.sh_size > 0
+		and section.header.sh_flags & SHF_ALLOC
+		and section.header.sh_flags & SHF_EXECINSTR
+		for section in elf.iter_sections()
 	)

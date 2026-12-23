@@ -67,12 +67,21 @@ __asm__(
 	".size self_call, .-self_call\n"
 );
 
+[[gnu::noipa, gnu::used]] void compiled_leaf(void) {}
+
+[[gnu::noipa, gnu::used]] void compiled_indirect(void (* callee)(void)) {
+	callee();
+	observe("called");
+}
+
 int main(int argc, [[maybe_unused]] char * argv[argc + 1]) {
 	calls_leaf();
 	tail_to_leaf();
 	unsized();
 	variable_sub(argc * 8);
 	indirect(leaf_push);
+	compiled_leaf();
+	compiled_indirect(leaf_push);
 	if (argc > 99) {
 		self_call();
 	}

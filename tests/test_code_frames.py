@@ -10,11 +10,19 @@ from typing import TYPE_CHECKING
 import msgspec
 import pytest
 
-from dynamic_call_tree_resolution import Address, Machine, StackEntryReport, UnboundedStack, load
+from dynamic_call_tree_resolution import (
+	Address,
+	CallEdge,
+	Machine,
+	StackEntryReport,
+	UnboundedStack,
+	load,
+)
 from dynamic_call_tree_resolution.cli import stack
 from dynamic_call_tree_resolution.vsa.cfg import control_flow_graphs, function_falls
 from dynamic_call_tree_resolution.vsa.frames import code_depths, code_measure
 from tests.programs import a32, build_program
+from tests.records import write_records
 from tests.toolchains import FIXTURES, build_cortex_m3, run_cortex_m3
 
 if TYPE_CHECKING:
@@ -320,18 +328,21 @@ def test_the_library_code_the_sensor_threads_reach_measures_as_its_disassembly_c
 def test_a_su_record_wins_over_the_code_and_only_callees_without_one_are_measured(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-	elf = build_cortex_m3((FIXTURES / "code_frames.c",), tmp_path / "image.elf", "-g", "-O2")
-	(tmp_path / "main.c.ci").write_text(
-		'graph: { title: "main.c"\n'
-		'node: { title: "main" label: "main\\nmain.c:1:5\\n16 bytes (static)" }\n'
-		'edge: { sourcename: "main" targetname: "leaf_push" }\n'
-		'edge: { sourcename: "main" targetname: "calls_leaf" }\n'
-		"}\n"
+	elf = build_cortex_m3(
+		(FIXTURES / "code_frames.c",), tmp_path / "image.elf", "-g", "-O2", "-fstack-usage"
 	)
-	(tmp_path / "main.c.su").write_text(
-		"main.c:1:5:main\t16\tstatic\nmain.c:2:6:leaf_push\t4\tstatic\n"
+	build_directory = tmp_path / "build"
+	build_directory.mkdir()
+	write_records(
+		build_directory,
+		elf,
+		{"main": 16, "compiled_leaf": 4},
+		(
+			CallEdge(caller="main", callee="compiled_leaf"),
+			CallEdge(caller="main", callee="calls_leaf"),
+		),
 	)
-	stack(tmp_path, elf=elf, path="main")
+	stack(build_directory, elf=elf, path="main")
 	assert capsys.readouterr().out.splitlines()[1:] == [
 		"main: 44 bytes (measured: 1)",
 		"main +16 = 16 bytes",
@@ -342,18 +353,22 @@ def test_a_su_record_wins_over_the_code_and_only_callees_without_one_are_measure
 def test_a_register_call_its_ci_record_leaves_out_joins_the_graph_from_the_code(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-	elf = build_cortex_m3((FIXTURES / "code_frames.c",), tmp_path / "image.elf", "-g", "-O2")
-	(tmp_path / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "indirect" } }\n'
+	elf = build_cortex_m3(
+		(FIXTURES / "code_frames.c",), tmp_path / "image.elf", "-g", "-O2", "-fstack-usage"
 	)
-	(tmp_path / "main.c.su").write_text(
-		"main.c:1:5:main\t16\tstatic\nmain.c:2:6:indirect\t8\tstatic\n"
+	build_directory = tmp_path / "build"
+	build_directory.mkdir()
+	write_records(
+		build_directory,
+		elf,
+		{"main": 16, "compiled_indirect": 8},
+		(CallEdge(caller="main", callee="compiled_indirect"),),
 	)
-	stack(tmp_path, elf=elf, path="main")
+	stack(build_directory, elf=elf, path="main")
 	assert capsys.readouterr().out.splitlines()[1:] == [
 		"main: 44 bytes (measured: 1)",
 		"main +16 = 16 bytes",
-		"indirect +8 = 24 bytes via static",
+		"compiled_indirect +8 = 24 bytes via static",
 		"leaf_push +20 = 44 bytes via indirect: candidate (measured)",
 	]
 
@@ -753,10 +768,10 @@ def test_a_call_of_what_every_declaration_says_never_returns_ends_the_path(
 		pytest.param(
 			("-DRESET_ATTRIBUTE=", "-DSTATIC_FUNCTION"),
 			"0x30101",
-			2,
+			3,
 			id="another unit's static function",
 		),
-		pytest.param(("-DWEAK_DEFINITION",), "0x30101", 1, id="a replaced function that returns"),
+		pytest.param(("-DWEAK_DEFINITION",), "0x30101", 2, id="a replaced function that returns"),
 		pytest.param(
 			("-DALIAS", "-Wl,--defsym=rom_alias=0x30101"),
 			"0x30101",

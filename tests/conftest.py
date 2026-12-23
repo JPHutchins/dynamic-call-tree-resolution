@@ -41,7 +41,7 @@ FIXTURE_VARIANTS: dict[str, tuple[str, tuple[str, ...]]] = {
 
 def _compile(source: Path, output: Path, *flags: str) -> Path:
 	subprocess.run(
-		[*host_cc(*flags), str(source), "-o", str(output)],
+		[*host_cc("-fstack-usage", *flags), str(source), "-o", str(output)],
 		check=True,
 		capture_output=True,
 	)

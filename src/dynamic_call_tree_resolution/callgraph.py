@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final
 
 from salix import Struct
 
-from dynamic_call_tree_resolution.composition import flatmap
+from dynamic_call_tree_resolution.composition import flatmap, merged
 from dynamic_call_tree_resolution.model import SourceLocation
 
 if TYPE_CHECKING:
@@ -62,6 +62,7 @@ def edge_nodes(edge: CallEdge) -> tuple[str, ...]:
 
 
 _TOKEN: Final = re.compile(r'"(?P<quoted>[^"]*)"|(?P<unterminated>")|[{}:]|[^\s{}:"][^\s{}:]*')
+_FRAME_BYTES: Final = re.compile(r"(?P<bytes>\d+) bytes \(")
 _LOCATED: Final = re.compile(r"(?P<path>.+):(?P<line>\d+):(?P<column>\d+)")
 
 
@@ -72,11 +73,11 @@ class IndirectCall(Struct):
 	location: SourceLocation
 
 
-class _VcgEdge(Struct):
-	"""One raw ``.ci`` edge entry."""
+class _VcgGraph(Struct):
+	"""A ``.ci`` graph's title, and its raw entries by kind."""
 
-	sourcename: str
-	targetname: str
+	title: str | None
+	entries: Mapping[str, list[dict[str, str]]]
 
 
 class _Parsed[T](Struct):
@@ -88,72 +89,99 @@ class _Parsed[T](Struct):
 
 
 def parse_callgraph(path: Path) -> tuple[CallEdge, ...]:
-	return tuple(
-		CallEdge(caller=edge.sourcename, callee=edge.targetname)
-		for edge in _parse_vcg(path.read_text())
-	)
+	return callgraph_file(path).edges
 
 
 def load_callgraph(build_directory: Path) -> tuple[CallEdge, ...]:
 	return tuple(flatmap(lambda file: file.edges, callgraph_files(build_directory)))
 
 
+class CallgraphNode(Struct):
+	"""A function a ``.ci`` file defines or calls."""
+
+	title: str
+	place: str
+	"""Where it is declared, as GCC prints it: empty for a placeholder, ``<built-in>`` for a
+	routine of GCC's own."""
+	defined: bool
+	"""Whether the unit defines it."""
+	bytes: int | None
+	"""Its frame, when GCC also printed the stack usage."""
+
+
 class CallgraphFile(Struct):
-	"""One ``.ci`` file's call edges."""
+	"""One ``.ci`` file's functions and call edges."""
 
 	path: Path
+	source: str
+	"""The unit's source, as its command line named it."""
+	nodes: tuple[CallgraphNode, ...]
 	edges: tuple[CallEdge, ...]
 
 
 def callgraph_files(build_directory: Path) -> tuple[CallgraphFile, ...]:
-	return tuple(
-		CallgraphFile(path=callgraph_file, edges=parse_callgraph(callgraph_file))
-		for callgraph_file in sorted(build_directory.glob("**/*.ci"))
+	return tuple(map(callgraph_file, sorted(build_directory.glob("**/*.ci"))))
+
+
+def callgraph_file(path: Path) -> CallgraphFile:
+	graph = _parse_body(_tokenize(path.read_text()), 0, "graph").value
+	return CallgraphFile(
+		path=path,
+		source=graph.title if graph.title is not None else path.name.removesuffix(".ci"),
+		nodes=tuple(_node(entry) for entry in graph.entries.get("node", ()) if "title" in entry),
+		edges=tuple(map(_edge, graph.entries.get("edge", ()))),
 	)
 
 
-def callgraph_locations(path: Path) -> Mapping[str, SourceLocation]:
-	return {
-		entry["title"]: location
-		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.get("node", [])
-		if "title" in entry
-		if (location := _label_location(entry.get("label", ""))) is not None
-	}
+def _node(entry: dict[str, str]) -> CallgraphNode:
+	label = entry.get("label", "").split(r"\n")
+	return CallgraphNode(
+		title=entry["title"],
+		place=next(iter(label[1:2]), ""),
+		defined=entry.get("shape") != "ellipse",
+		bytes=_frame_bytes(next(iter(label[2:3]), "")),
+	)
+
+
+def _frame_bytes(usage: str) -> int | None:
+	"""The bytes a node's stack usage states.
+
+	>>> _frame_bytes("264 bytes (static)"), _frame_bytes("")
+	(264, None)
+	"""
+	match _FRAME_BYTES.match(usage):
+		case None:
+			return None
+		case found:
+			return int(found["bytes"])
+
+
+def node_locations(file: CallgraphFile) -> Mapping[str, SourceLocation]:
+	return merged(map(_node_location, file.nodes))
+
+
+def _node_location(node: CallgraphNode) -> Mapping[str, SourceLocation]:
+	match _location(node.place):
+		case None:
+			return {}
+		case location:
+			return {node.title: location}
 
 
 def indirect_calls(path: Path) -> tuple[IndirectCall, ...]:
 	return tuple(
 		IndirectCall(caller=entry["sourcename"], location=location)
-		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.get("edge", [])
+		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.entries.get(
+			"edge", ()
+		)
 		if entry.get("targetname") == "__indirect_call"
 		if (location := _location(entry.get("label", ""))) is not None
 	)
 
 
-def libcall_nodes(path: Path) -> frozenset[str]:
+def libcall_nodes(file: CallgraphFile) -> frozenset[str]:
 	"""The calls GCC records as ``<built-in>``: libgcc and libc routines it emits itself."""
-	return frozenset(
-		entry["title"]
-		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.get("node", [])
-		if "title" in entry and entry.get("label", "").split(r"\n")[1:2] == ["<built-in>"]
-	)
-
-
-def _label_location(label: str) -> SourceLocation | None:
-	"""Where a ``.ci`` node's label says its function is declared.
-
-	>>> _label_location(
-	...     chr(92).join(("z_swap_irqlock", "n/src/kswap.h:199:19", "n0 bytes (static)"))
-	... )
-	SourceLocation(file='kswap.h', line=199, column=19)
-	>>> _label_location("printk") is None
-	True
-	"""
-	match label.split(r"\n")[1:2]:
-		case [place]:
-			return _location(place)
-		case _:
-			return None
+	return frozenset(node.title for node in file.nodes if node.place == "<built-in>")
 
 
 def _location(place: str) -> SourceLocation | None:
@@ -175,17 +203,11 @@ def _location(place: str) -> SourceLocation | None:
 			)
 
 
-def _parse_vcg(text: str) -> tuple[_VcgEdge, ...]:
-	return tuple(
-		_edge(entry) for entry in _parse_body(_tokenize(text), 0, "graph").value.get("edge", [])
-	)
-
-
-def _edge(entry: dict[str, str]) -> _VcgEdge:
+def _edge(entry: dict[str, str]) -> CallEdge:
 	missing = next((key for key in ("sourcename", "targetname") if key not in entry), None)
 	if missing is not None:
 		raise ValueError(f"edge entry is missing {missing!r}")
-	return _VcgEdge(sourcename=entry["sourcename"], targetname=entry["targetname"])
+	return CallEdge(caller=entry["sourcename"], callee=entry["targetname"])
 
 
 def _tokenize(text: str) -> tuple[str, ...]:
@@ -210,9 +232,10 @@ def _parse_body(
 	tokens: tuple[str, ...],
 	index: int,
 	key: str,
-) -> _Parsed[dict[str, list[dict[str, str]]]]:
+) -> _Parsed[_VcgGraph]:
 	if tokens[index] != key or tokens[index + 1] != ":" or tokens[index + 2] != "{":
 		raise ValueError(f"expected '{key}: {{' at token {index}")
+	title: str | None = None
 	entries: dict[str, list[dict[str, str]]] = {}
 	index += 3
 	while tokens[index] != "}":
@@ -225,8 +248,9 @@ def _parse_body(
 			entries.setdefault(entry_key, []).append(parsed.value)
 			index = parsed.end
 		else:
+			title = tokens[index] if entry_key == "title" else title
 			index += 1
-	return _Parsed(value=entries, end=index + 1)
+	return _Parsed(value=_VcgGraph(title=title, entries=entries), end=index + 1)
 
 
 def _parse_entry(tokens: tuple[str, ...], index: int) -> _Parsed[dict[str, str]]:

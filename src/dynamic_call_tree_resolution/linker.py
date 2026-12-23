@@ -11,9 +11,9 @@ from enum import StrEnum
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Final
 
-from salix import Struct
+from salix import Struct, replace
 
-from dynamic_call_tree_resolution.callgraph import CallgraphFile, libcall_nodes
+from dynamic_call_tree_resolution.callgraph import libcall_nodes
 from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.loader import defined_function_names
 from dynamic_call_tree_resolution.stack_analysis import frame_key
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 	from collections.abc import Iterable, Iterator, Mapping
 	from pathlib import Path
 
-	from dynamic_call_tree_resolution.callgraph import CallEdge
+	from dynamic_call_tree_resolution.callgraph import CallEdge, CallgraphFile, CallgraphNode
 	from dynamic_call_tree_resolution.stack_usage import StackUsage
 
 MAP: Final = "zephyr_final.map"
@@ -262,7 +262,9 @@ class _LinkedEdge(Struct):
 class _LinkedEdges(Struct):
 	"""One ``.ci`` file's edges, each with how the final link kept its caller."""
 
-	path: Path
+	file: CallgraphFile
+	nodes: tuple[CallgraphNode, ...]
+	"""Without the functions the final link did not keep."""
 	edges: tuple[_LinkedEdge, ...]
 
 
@@ -315,8 +317,9 @@ def held_artifacts(
 	discarded = frozenset(_frame_keys(every_usage, Linkage.DISCARDED)) - held
 	return HeldArtifacts(
 		callgraphs=tuple(
-			CallgraphFile(
-				path=linked_file.path,
+			replace(
+				linked_file.file,
+				nodes=linked_file.nodes,
 				edges=tuple(
 					linked.edge
 					for linked in linked_file.edges
@@ -355,11 +358,18 @@ def _linked_edges(
 ) -> _LinkedEdges:
 	not_kept = frozenset(
 		name
-		for name in libcall_nodes(file.path)
+		for name in libcall_nodes(file)
 		if libcall_linkage(records, name) is not Linkage.IN_IMAGE
 	)
 	return _LinkedEdges(
-		path=file.path,
+		file=file,
+		nodes=tuple(
+			node
+			for node in file.nodes
+			if not node.defined
+			or linkage(records, build_directory, file.path, node.title.rsplit(":", 1)[-1])
+			is Linkage.IN_IMAGE
+		),
 		edges=tuple(
 			_LinkedEdge(
 				edge=edge,
