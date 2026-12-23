@@ -394,6 +394,52 @@ def test_debug_information_without_locals_places_no_function_in_a_variable(
 	) == (True, {"gap\tinstall"})
 
 
+def test_a_static_keeps_its_number_without_types(tmp_path: Path) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": "void one(void);\nvoid call(void);\nvoid call(void) {\n"
+			"\tstatic void (*volatile hook)(void) = one;\n\tstatic int volatile count;\n"
+			"\tcount = 1;\n\tvoid (*code)(void) = hook;\n\tif (count && code) {\n\t\tcode();\n\t}\n}\n"
+		},
+		"-g1",
+	) == {"site\tcall\tvariable\thook.0", "write\tcall\tvariable\tcount.1"}
+
+
+def test_a_static_behind_a_files_own_is_neither_without_types(tmp_path: Path) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": "static void (*volatile hook)(void);\nstatic inline void run(void) {\n"
+			"\tvoid (*code)(void) = hook;\n\tif (code) {\n\t\tcode();\n\t}\n}\n"
+			"void call(void);\nvoid call(void) {\n"
+			"\tstatic void (*volatile hook)(void);\n\tif (hook) {\n\t\thook();\n\t}\n\trun();\n"
+			'\t__asm__ volatile("" : "=m"(hook));\n}\n'
+			"void fire(void);\nvoid fire(void) {\n\trun();\n}\n"
+		},
+		"-g1",
+	) == {
+		"site\tcall\tother\tvoid (*<Txxxx>) (void)",
+		"site\tfire\tvariable\thook",
+		"pass\tcall\t<asm>\t0\tnone",
+		"write\tcall\tvariable\thook",
+	}
+
+
+def test_a_static_with_an_initializer_is_stored_into(tmp_path: Path) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": f"{_THREE}void one(void);\nvoid install(void);\nvoid install(void) {{\n"
+			"\tstatic void (*volatile hook)(void) = one;\n\thook();\n\thook = three;\n}\n"
+		},
+	) == {
+		"site\tinstall\tvariable\thook.0",
+		"store\tinstall\tvariable\thook.0\tfunction\tthree",
+		"write\tinstall\tvariable\thook.0",
+	}
+
+
 def test_a_call_that_two_functions_of_one_name_may_answer_hands_its_pointers_on(
 	tmp_path: Path,
 ) -> None:
@@ -424,3 +470,23 @@ def test_a_call_that_two_functions_of_one_name_may_answer_hands_its_pointers_on(
 		"write\ttake\tfield\tstruct ops\tcount",
 		"write\ttake.0\tfield\tstruct ops\tcount",
 	} <= described
+
+
+def test_a_local_in_a_register_of_its_own_has_its_name_and_type(tmp_path: Path) -> None:
+	described = described_build(
+		tmp_path,
+		{
+			"a.c": f"{_THREE}struct ops {{\n\tvoid (*run)(void);\n}};\n"
+			"void install(struct ops * given);\nvoid install(struct ops * given) {\n"
+			'\tregister struct ops * held __asm__("r3") = given;\n'
+			'\t__asm__ volatile("" : : "r"(held));\n}\n'
+			"void call(void (*code)(void));\nvoid call(void (*code)(void)) {\n"
+			'\tregister void (*held)(void) __asm__("r3") = code;\n'
+			'\t__asm__ volatile("blx %0" : : "r"(held) : "lr");\n}\n'
+		},
+	)
+	assert {
+		"pass\tinstall\t<asm>\t0\trecord\tstruct ops",
+		"store\tcall\tvariable\theld\tparameter\tcode",
+	} <= described
+	assert not any(line.startswith("gap") for line in described)

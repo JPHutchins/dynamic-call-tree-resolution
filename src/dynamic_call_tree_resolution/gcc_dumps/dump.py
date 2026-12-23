@@ -20,6 +20,8 @@ _CALL_FLAGS: Final = re.compile(r";(?: \[[^\[\]]*\])*$")
 _LABEL: Final = re.compile(r"^<(?:bb \d+|L\d+)>")
 _STRING: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
 _PHI: Final = re.compile(r"^# (.+ = PHI <.*>)$")
+_DECLARATION_END: Final = re.compile(r"(?: = | __asm__ \().*", re.DOTALL)
+"""What follows a declaration's name: an initializer, or a label or register."""
 _LOGICAL_LINE: Final = re.compile(r'(?:[^"\n]|"(?:[^"\\]|\\.)*")+')
 """A line of a dump, or several where a string literal spans them, as an asm template can."""
 
@@ -179,8 +181,13 @@ def _declaration(text: str) -> _Declared:
 	_Declared(name='_char_out.0_1', type='int (*<T9f7>) (int)')
 	>>> _declaration("  struct api local[2][3];")
 	_Declared(name='local', type='struct api[2][3]')
+	>>> _declaration("  static int (*<T9f7>) (int) hook = [a.c:3:9] other;")
+	_Declared(name='hook', type='static int (*<T9f7>) (int)')
+	>>> _declaration("  register int (*<T9f7>) (int) fn __asm__ (*r3);")
+	_Declared(name='fn', type='int (*<T9f7>) (int)')
 	"""
-	type_text, _, declarator = text.strip().removesuffix(";").rpartition(" ")
+	declared = _DECLARATION_END.sub("", text.strip().removesuffix(";").removeprefix("register "))
+	type_text, _, declarator = declared.rpartition(" ")
 	name, bracket, bounds = declarator.partition("[")
 	return _Declared(name=name, type=f"{type_text}{bracket}{bounds}")
 
