@@ -5,15 +5,16 @@
 
 from __future__ import annotations
 
+from functools import partial
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Protocol, assert_never
+from typing import TYPE_CHECKING, Final, assert_never
 
+from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.loader.dwarf import (
 	BLOCK_FORMS,
 	DW_OP_ADDR,
 	every_die,
 	exprloc,
-	int_value,
 	plus_uconst,
 	string_value,
 )
@@ -24,13 +25,16 @@ from dynamic_call_tree_resolution.loader.layouts import (
 	die_type,
 	layout_name,
 	pointee_kind,
-	strip_qualifiers,
+	type_size,
 )
 from dynamic_call_tree_resolution.loader.ownership import (
+	Claim,
 	DataSymbol,
 	PlacedVariable,
+	claims_at,
+	object_at,
 	symbol_size,
-	undropped,
+	unhidden,
 )
 from dynamic_call_tree_resolution.model import (
 	Address,
@@ -48,9 +52,9 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.model import ByteOrder
 
 
-class _Placed(Protocol):
-	@property
-	def address(self) -> Address: ...
+_FUNCTION_SCOPES: Final = frozenset(
+	{"DW_TAG_subprogram", "DW_TAG_lexical_block", "DW_TAG_inlined_subroutine"}
+)
 
 
 def objects_from_symtab(
@@ -86,13 +90,15 @@ def objects_from_dwarf(
 		for die in every_die(dwarf)
 		if die.tag == "DW_TAG_variable"
 		and "DW_AT_declaration" not in die.attributes
-		and "DW_AT_name" in die.attributes
+		and "DW_AT_name" in _declared(die).attributes
 	)
 	located = (_placed_variable(die, pointer_size, byte_order) for die in defined)
 	return _by_address(variable for variable in located if variable is not None)
 
 
-def _by_address[T: _Placed](items: Iterable[T]) -> dict[Address, tuple[T, ...]]:
+def _by_address[T: (DataSymbol, PlacedVariable, Claim)](
+	items: Iterable[T],
+) -> dict[Address, tuple[T, ...]]:
 	placed = tuple(items)
 	groups = {
 		address: tuple(group)
@@ -101,25 +107,45 @@ def _by_address[T: _Placed](items: Iterable[T]) -> dict[Address, tuple[T, ...]]:
 	return {item.address: groups[item.address] for item in placed}
 
 
-def _address_of(placed: _Placed) -> Address:
+def _address_of(placed: DataSymbol | PlacedVariable | Claim) -> Address:
 	return placed.address
+
+
+def _declared(die: DIE) -> DIE:
+	"""The declaration a definition completes, which has its name; else the definition."""
+	return (
+		die.get_DIE_from_attribute("DW_AT_specification")
+		if "DW_AT_specification" in die.attributes
+		else die
+	)
 
 
 def _placed_variable(die: DIE, pointer_size: int, byte_order: ByteOrder) -> PlacedVariable | None:
 	address = _location_address(die, pointer_size, byte_order)
-	linkage_name = die.attributes.get("DW_AT_linkage_name")
+	declared = _declared(die)
+	typed = die if "DW_AT_type" in die.attributes else declared
+	linkage_name = die.attributes.get(
+		"DW_AT_linkage_name", declared.attributes.get("DW_AT_linkage_name")
+	)
 	return (
 		PlacedVariable(
-			name=string_value(die.attributes["DW_AT_name"]),
+			name=string_value(declared.attributes["DW_AT_name"]),
 			linkage_name=string_value(linkage_name) if linkage_name is not None else None,
 			address=address,
-			type_name=layout_name(die_type(die)),
-			signature=_object_signature(die),
-			size=_byte_size_of(die),
+			type_name=layout_name(die_type(typed)),
+			signature=_object_signature(typed),
+			type_size=type_size(die_type(typed)),
+			in_function=_in_function(die),
+			completes_declaration=declared is not die,
 		)
 		if address is not None
 		else None
 	)
+
+
+def _in_function(die: DIE) -> bool:
+	parent = die.get_parent()
+	return parent is not None and parent.tag in _FUNCTION_SCOPES
 
 
 def _object_signature(die: DIE) -> FunctionSignature | None:
@@ -154,14 +180,6 @@ def _merged_address(block: Address, offset: int | None) -> Address | None:
 	return Address(block + offset) if block != 0 and offset is not None else None
 
 
-def _byte_size_of(die: DIE) -> int:
-	type_die = strip_qualifiers(die_type(die))
-	if type_die is None:
-		return 0  # pragma: no cover
-	byte_size = type_die.attributes.get("DW_AT_byte_size")
-	return int_value(byte_size) if byte_size is not None else 0  # pragma: no branch
-
-
 def types_of_declarations(dwarf: DWARFInfo | None) -> dict[str, str]:
 	if dwarf is None:
 		return {}
@@ -185,30 +203,25 @@ def merge_objects(
 			symbol for symbol in chain.from_iterable(symbols.values()) if symbol.is_object
 		).items()
 	}
-	placed = _by_address(
-		chain.from_iterable(undropped(symbols, here) for here in variables.values())
+	claims = _by_address(
+		unhidden(
+			tuple(flatmap(partial(claims_at, symbols), variables.values())),
+			symbol_objects.values(),
+		)
 	)
-	return {
+	objects = {
+		**symbol_objects,
 		**{
-			address: _placed_object(here[-1], symbol_objects.get(address))
-			for address, here in placed.items()
-		},
-		**{
-			address: symbol_object
-			for address, symbol_object in symbol_objects.items()
-			if address not in placed
+			address: object_at(here, symbol_objects.get(address))
+			for address, here in claims.items()
 		},
 	}
-
-
-def _placed_object(variable: PlacedVariable, symbol_object: DataObject | None) -> DataObject:
-	return DataObject(
-		name=variable.name,
-		address=variable.address,
-		size=max(variable.size, symbol_object.size if symbol_object is not None else 0),
-		type_name=variable.type_name,
-		signature=variable.signature,
+	undeclared = (
+		address
+		for address, here in claims.items()
+		if not all(claim.variable.completes_declaration for claim in here)
 	)
+	return {**{address: objects[address] for address in undeclared}, **objects}
 
 
 def _symbol_object(symbol: DataSymbol, declaration_types: Mapping[str, str]) -> DataObject:

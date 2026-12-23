@@ -19,6 +19,9 @@ struct _static_thread_data {
 	}
 }
 
+#ifdef DECLARED
+extern struct _static_thread_data const volatile _k_thread_data_tid;
+#endif
 struct _static_thread_data const volatile _k_thread_data_tid = {.init_entry = worker};
 
 [[gnu::noinline]] void z_thread_entry(

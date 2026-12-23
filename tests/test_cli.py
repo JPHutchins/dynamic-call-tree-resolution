@@ -298,10 +298,35 @@ def test_cli_stack_keeps_a_threads_row_when_a_local_holds_its_records_address(
 	]
 
 
-def _tid_rows(build_directory: Path, capsys: pytest.CaptureFixture[str], *flags: str) -> list[str]:
+@pytest.mark.parametrize("declared", [(), ("-DDECLARED",)], ids=["defined", "declared"])
+@pytest.mark.parametrize(
+	"sources",
+	[
+		("record_view.c", "thread_through_local.c"),
+		("thread_through_local.c", "record_view.c"),
+	],
+	ids=["view_first", "record_first"],
+)
+def test_cli_stack_keeps_a_threads_row_beside_a_variable_of_another_type(
+	tmp_path: Path,
+	capsys: pytest.CaptureFixture[str],
+	declared: tuple[str, ...],
+	sources: tuple[str, ...],
+) -> None:
+	assert _tid_rows(tmp_path / "build", capsys, "-fcommon", *declared, sources=sources) == [
+		"tid: 296 bytes (exception frame: 36 bytes)"
+	]
+
+
+def _tid_rows(
+	build_directory: Path,
+	capsys: pytest.CaptureFixture[str],
+	*flags: str,
+	sources: tuple[str, ...] = ("thread_through_local.c",),
+) -> list[str]:
 	build_directory.mkdir()
 	elf = build_cortex_m3(
-		(FIXTURES / "reproducers" / "thread_through_local.c",),
+		tuple(FIXTURES / "reproducers" / source for source in sources),
 		build_directory / "image.elf",
 		"-g",
 		"-O2",

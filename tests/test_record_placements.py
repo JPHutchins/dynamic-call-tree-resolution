@@ -84,7 +84,7 @@ def test_an_object_places_every_record_it_holds(fixture_elfs: dict[str, Path]) -
 	objects = {data_object.name: data_object for data_object in program.objects.values()}
 	placed = {
 		name: tuple(object_placements(program.layouts, objects[name]))
-		for name in ("nodes", "rows", "arms", "counter", "leaves")
+		for name in ("nodes", "rows", "ended", "arms", "counter", "leaves")
 	}
 	assert {name: Counter(map(_kind_of, placements)) for name, placements in placed.items()} == {
 		"nodes": Counter(
@@ -97,6 +97,7 @@ def test_an_object_places_every_record_it_holds(fixture_elfs: dict[str, Path]) -
 			}
 		),
 		"rows": Counter({"struct leaf": 4, "struct rows": 1, UnwalkedReason.UNSIZED_ARRAY: 1}),
+		"ended": Counter({"struct leaf": 1, "struct ended": 1, UnwalkedReason.UNSIZED_ARRAY: 1}),
 		"arms": Counter(
 			{
 				"struct leaf": 10,
