@@ -43,6 +43,10 @@ first_half:
 	.size whole, 8
 whole:
 	.4byte closed, opened
+	.type entries, %object
+	.size entries, 12
+entries:
+	.4byte opened, closed, opened
 	.type pair, %object
 pair:
 	.4byte opened, closed
@@ -180,6 +184,39 @@ single_type:
 	.uleb128 5
 	.byte 0x03
 	.4byte whole
+entry_type:
+	.uleb128 7
+	.asciz "entry"
+	.byte 4
+	.uleb128 8
+	.asciz "run"
+	.4byte pointer_type - unit
+	.byte 0
+	.byte 0
+	.uleb128 7
+	.asciz "entry"
+	.byte 12
+	.uleb128 8
+	.asciz "run"
+	.4byte pointer_type - unit
+	.byte 0
+	.uleb128 8
+	.asciz "stop"
+	.4byte pointer_type - unit
+	.byte 8
+	.byte 0
+entry_array_type:
+	.uleb128 5
+	.4byte entry_type - unit
+	.uleb128 14
+	.4byte int_type - unit
+	.byte 0
+	.uleb128 9
+	.asciz "entries"
+	.4byte entry_array_type - unit
+	.uleb128 5
+	.byte 0x03
+	.4byte entries
 	.uleb128 9
 	.asciz "pair"
 	.4byte single_type - unit

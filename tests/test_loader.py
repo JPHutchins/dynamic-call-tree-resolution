@@ -452,7 +452,7 @@ def test_a_local_hides_nothing_and_a_static_in_a_function_is_an_object(
 		)
 	)
 	assert {
-		(item.name, item.type_name, item.size)
+		item.name: _Described(item.type_name, item.size)
 		for item in program.objects.values()
 		if item.name
 		in {
@@ -464,9 +464,9 @@ def test_a_local_hides_nothing_and_a_static_in_a_function_is_an_object(
 			"calls",
 		}
 	} == {
-		("clock_device", "struct device", 12),
-		("unit.declared_driver", "struct driver", 8),
-		("calls", "int", 4),
+		"clock_device": _Described("struct device", 12),
+		"unit.declared_driver": _Described("struct driver", 8),
+		"calls": _Described("int", 4),
 	}
 	assert {
 		render_path(assignment.path)
@@ -485,19 +485,19 @@ def test_a_local_hides_nothing_and_a_static_in_a_function_is_an_object(
 @pytest.mark.image
 def test_an_empty_variable_hides_no_symbol_without_a_variable(shared_addresses: Program) -> None:
 	assert {
-		(item.name, item.type_name, item.size)
+		item.name: _Described(item.type_name, item.size)
 		for item in shared_addresses.objects.values()
 		if item.name in {"empty", "table"}
-	} == {("table", "function pointer []", 8)}
+	} == {"table": _Described("function pointer []", 8)}
 
 
 @pytest.mark.image
 def test_a_renamed_table_keeps_the_size_of_its_symbol(shared_addresses: Program) -> None:
 	assert {
-		(item.name, item.type_name, item.size)
+		item.name: _Described(item.type_name, item.size)
 		for item in shared_addresses.objects.values()
 		if item.name in {"labelled", "other_name"}
-	} == {("labelled", "struct handlers", 12)}
+	} == {"labelled": _Described("struct handlers", 12)}
 
 
 @pytest.mark.image
@@ -508,6 +508,14 @@ def test_an_untyped_symbol_gives_a_zeroed_static_its_size(tmp_path: Path) -> Non
 		)
 	)
 	assert {item.name: item.size for item in program.objects.values()}["command_line"] == 128
+
+
+class _Described(Struct):
+	"""What the image says of an object."""
+
+	type_name: str | None
+	size: int
+	has_signature: bool = False
 
 
 @pytest.mark.image
@@ -533,15 +541,19 @@ def test_an_object_of_two_types_has_none_and_one_of_two_signatures_or_lengths_ke
 	)
 	by_name = {item.name: item for item in program.objects.values()}
 	assert {
-		name: (by_name[name].type_name, by_name[name].signature is None, by_name[name].size)
+		name: _Described(
+			type_name=by_name[name].type_name,
+			size=by_name[name].size,
+			has_signature=by_name[name].signature is not None,
+		)
 		for name in ("first", "nameless", "number", "stored", "hook", "hooks")
 	} == {
-		"first": (None, True, 8),
-		"nameless": (None, True, 8),
-		"number": (None, True, 4),
-		"stored": (None, True, 4),
-		"hook": ("function pointer", True, 4),
-		"hooks": ("function pointer []", False, 16),
+		"first": _Described(None, 8),
+		"nameless": _Described(None, 8),
+		"number": _Described(None, 4),
+		"stored": _Described(None, 4),
+		"hook": _Described("function pointer", 4),
+		"hooks": _Described("function pointer []", 16, has_signature=True),
 	}
 	assert (
 		tuple(
@@ -564,14 +576,17 @@ def test_an_object_of_two_types_has_none_and_one_of_two_signatures_or_lengths_ke
 		pytest.param(
 			"small_view.c",
 			"large_view.c",
-			{"first": ("struct small", 8)},
+			{"first": _Described("struct small", 8)},
 			{"first.open": "opened"},
 			id="larger",
 		),
 		pytest.param(
 			"named_views.c",
 			"labelled_views.c",
-			{"hook": ("unsigned int", 4), "entry": ("struct tagged", 12)},
+			{
+				"hook": _Described("unsigned int", 4),
+				"entry": _Described("struct tagged", 12),
+			},
 			{"hook": "opened", "entry.stop": "opened"},
 			id="same_size",
 		),
@@ -582,7 +597,7 @@ def test_an_object_keeps_the_type_of_its_symbols_namesake_and_is_listed_for_the_
 	order: int,
 	named: str,
 	labelled: str,
-	objects: dict[str, tuple[str, int]],
+	objects: dict[str, _Described],
 	slots: dict[str, str],
 ) -> None:
 	program = load(
@@ -595,7 +610,9 @@ def test_an_object_keeps_the_type_of_its_symbols_namesake_and_is_listed_for_the_
 		)
 	)
 	by_name = {item.name: item for item in program.objects.values()}
-	assert {name: (by_name[name].type_name, by_name[name].size) for name in objects} == objects
+	assert {
+		name: _Described(by_name[name].type_name, by_name[name].size) for name in objects
+	} == objects
 	assert _candidate_names(program) == slots
 	assert {render_path(item.path): item.reason for item in not_enumerated(program)} == (
 		dict.fromkeys(objects, SkipReason.HIDDEN_CODE)
@@ -695,6 +712,8 @@ def test_clangs_pointers_without_a_size_and_its_names_place_every_slot(tmp_path:
 		"calls.runs.[1]": "opened",
 		"endless.[0]": "closed",
 		"endless.[1]": "opened",
+		"entries.[0].run": "opened",
+		"entries.[0].stop": "opened",
 		"pair.run": "opened",
 	}
 
@@ -706,6 +725,7 @@ def test_a_type_with_a_function_pointer_at_a_computed_offset_may_hide_code(tmp_p
 	)
 	assert {item.name for item in program.objects.values() if item.may_hide_code} == {
 		"table",
+		"entries",
 		"pair",
 	}
 
