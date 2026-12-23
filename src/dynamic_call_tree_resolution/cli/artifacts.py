@@ -11,7 +11,7 @@ from salix import Struct
 from dynamic_call_tree_resolution.callgraph import (
 	CallEdge,
 	callgraph_files,
-	callgraph_locations,
+	node_locations,
 )
 from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.identity import (
@@ -210,9 +210,7 @@ def _named_artifacts(
 
 def _named_edges(known: Identities | None, file: CallgraphFile) -> tuple[CallEdge, ...]:
 	return (
-		canonical_edges(
-			known, file.path.name.removesuffix(".ci"), callgraph_locations(file.path), file.edges
-		)
+		canonical_edges(known, file.path.name.removesuffix(".ci"), node_locations(file), file.edges)
 		if known is not None
 		else file.edges
 	)

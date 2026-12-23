@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from dynamic_call_tree_resolution import Address, load
-from dynamic_call_tree_resolution.callgraph import CallEdge, callgraph_files, callgraph_locations
+from dynamic_call_tree_resolution.callgraph import CallEdge, callgraph_files, node_locations
 from dynamic_call_tree_resolution.identity import (
 	Identities,
 	canonical_edges,
@@ -103,7 +103,7 @@ def _joins(program: Program, build_directory: Path) -> Counter[Address]:
 	return Counter(
 		address
 		for file in callgraph_files(build_directory)
-		for location in callgraph_locations(file.path).values()
+		for location in node_locations(file).values()
 		if (
 			address := known.by_declaration.get(
 				Declaration(unit=file.path.name.removesuffix(".ci"), location=location)
@@ -149,7 +149,7 @@ def test_an_alias_joins_the_body_its_ci_records_under_another_name(zephyr_fixtur
 		(frame_key(edge.caller), frame_key(edge.callee))
 		for file in callgraph_files(build_directory)
 		for edge in canonical_edges(
-			known, file.path.name.removesuffix(".ci"), callgraph_locations(file.path), file.edges
+			known, file.path.name.removesuffix(".ci"), node_locations(file), file.edges
 		)
 	}
 	assert {
@@ -174,7 +174,7 @@ def test_two_functions_sharing_a_name_become_two_nodes_each_with_its_own_frame(
 				for edge in canonical_edges(
 					known,
 					file.path.name.removesuffix(".ci"),
-					callgraph_locations(file.path),
+					node_locations(file),
 					file.edges,
 				)
 				for name in (edge.caller, edge.callee)
