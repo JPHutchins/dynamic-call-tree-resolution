@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Final
 from salix import Struct
 
 from dynamic_call_tree_resolution.composition import merged, unanimous
-from dynamic_call_tree_resolution.gcc_dumps.units import Record, anonymous_name
+from dynamic_call_tree_resolution.gcc_dumps.names import Record, anonymous_name
 from dynamic_call_tree_resolution.model import ArrayMember, EmbeddedStructMember
 
 if TYPE_CHECKING:
 	from collections.abc import Mapping
 
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction, Statement
-	from dynamic_call_tree_resolution.gcc_dumps.units import UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
 	from dynamic_call_tree_resolution.model import StructureLayout
 
 _TEMPORARY: Final = re.compile(r"^_\d+$")

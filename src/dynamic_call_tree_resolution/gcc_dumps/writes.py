@@ -19,6 +19,12 @@ from dynamic_call_tree_resolution.descriptors import (
 	Variable,
 	write_target_fields,
 )
+from dynamic_call_tree_resolution.gcc_dumps.assembly import (
+	ASSEMBLY_STATEMENT,
+	OPERAND_LISTS,
+	may_store,
+	operand_matches,
+)
 from dynamic_call_tree_resolution.gcc_dumps.dump import top_level_parts
 from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	ASSIGNMENT,
@@ -48,7 +54,7 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.descriptors import WriteTarget
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction
 	from dynamic_call_tree_resolution.gcc_dumps.expressions import Member, Scope
-	from dynamic_call_tree_resolution.gcc_dumps.units import Record, UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.names import Record, UnitTypes
 
 EVERY_STORE: Final = "writes\tcomplete"
 INDIRECT: Final = "<indirect>"
@@ -63,9 +69,6 @@ _MEMORY: Final = re.compile(
 	r"^MEM(?: <(.+?)>)? ?\[\((.+?) \*(?: \{ref-all\})?\)([^\[\]]+?)(?: \+ (\d+)B)?\]$"
 )
 _DEREFERENCE: Final = re.compile(r"^\(\*(.+)\)$|^\*(.+)$")
-_ASSEMBLY: Final = re.compile(r"^__asm__(?: __volatile__)?\(\"((?:[^\"\\]|\\.)*)\"(.*)\)$")
-_OPERAND: Final = re.compile(r"^\"([^\"]*)\" (.+)$")
-_OPERAND_LISTS: Final = re.compile(r"\s*:\s*")
 _ARRAY_TYPE: Final = re.compile(r"^(.+)\[(\d+)\]$")
 _POINTER_WIDTH: Final = 4
 _SCALAR_WIDTHS: Final = {
@@ -85,12 +88,6 @@ _SCALAR_WIDTHS: Final = {
 	"double": 8,
 	"long double": 8,
 }
-_NON_STORING: Final = frozenset(
-	{"", "bkpt", "cpsid", "cpsie", "dmb", "dsb", "isb", "mov", "movs", "mrs", "msr", "nop", "sev"}
-	| {"svc", "wfe", "wfi"}
-)
-"""The instructions an asm template may hold without storing: barriers, special registers, moves,
-hints and the supervisor call, whose handler is code without a dump."""
 _WRAP: Final = 1 << 32
 _ARRAY_POINTEE: Final = re.compile(r"^.+\[\d+\]\s*\*$")
 """GCC prints a negative ``MEM`` offset as its 32-bit unsigned wrap."""
@@ -204,7 +201,7 @@ def _writes(
 	call = CALL.match(body)
 	assignment = ASSIGNMENT.match(body)
 	if body.startswith("__asm__"):
-		return _assembly(scope, at, _ASSEMBLY.match(body))
+		return _assembly(scope, at, ASSEMBLY_STATEMENT.match(body))
 	if call is not None and _CONDITION.match(body) is None:
 		result = _STORED_RESULT.match(body)
 		return (
@@ -270,9 +267,9 @@ def _assembly(scope: Scope, at: Located, assembly: re.Match[str] | None) -> tupl
 	"""
 	if assembly is None:
 		return (WriteRecord(at=at, target=Unknown()),)
-	lists = _OPERAND_LISTS.split(assembly.group(2))[1:]
-	outputs = _operands(lists[0]) if lists else ()
-	inputs = _operands(lists[1]) if len(lists) > 1 else ()
+	lists = OPERAND_LISTS.split(assembly.group(2))[1:]
+	outputs = operand_matches(lists[0]) if lists else ()
+	inputs = operand_matches(lists[1]) if len(lists) > 1 else ()
 	clobbers = lists[2] if len(lists) > 2 else ""
 	operands = (*outputs, *inputs)
 	return (
@@ -290,43 +287,10 @@ def _assembly(scope: Scope, at: Located, assembly: re.Match[str] | None) -> tupl
 		),
 		*(
 			(WriteRecord(at=at, target=Unknown()),)
-			if None in operands or ('"memory"' in clobbers and _may_store(assembly.group(1)))
+			if None in operands or ('"memory"' in clobbers and may_store(assembly.group(1)))
 			else ()
 		),
 	)
-
-
-def _may_store(template: str) -> bool:
-	r"""Whether an asm template holds an instruction other than those that store nothing.
-
-	>>> _may_store(""), _may_store("MSR basepri, %0"), _may_store("mov r0, %0\n\tsvc 3")
-	(False, False, False)
-	>>> _may_store("str %1, [%0]")
-	True
-	"""
-	lines = template.replace("\\n", "\n").replace(";", "\n").splitlines()
-	return any(
-		mnemonic.lower() not in _NON_STORING
-		for mnemonic in flatmap(lambda line: line.split()[:1], lines)
-		if not mnemonic.startswith(".")
-	)
-
-
-def assembly_operands(body: str) -> tuple[str, ...] | None:
-	"""The expressions of an inline asm statement's outputs and inputs; none when unreadable."""
-	assembly = _ASSEMBLY.match(body)
-	if assembly is None:
-		return None
-	operands = tuple(flatmap(_operands, _OPERAND_LISTS.split(assembly.group(2))[1:3]))
-	return (
-		None
-		if None in operands
-		else tuple(operand.group(2) for operand in operands if operand is not None)
-	)
-
-
-def _operands(text: str) -> tuple[re.Match[str] | None, ...]:
-	return tuple(_OPERAND.match(operand) for operand in top_level_parts(text) if operand)
 
 
 def _field(scope: Scope, member: Member) -> WriteTarget:

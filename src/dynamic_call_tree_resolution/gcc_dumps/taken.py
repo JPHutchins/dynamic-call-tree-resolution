@@ -21,6 +21,7 @@ from dynamic_call_tree_resolution.descriptors import (
 	Variable,
 	write_target_fields,
 )
+from dynamic_call_tree_resolution.gcc_dumps.assembly import assembly_operands
 from dynamic_call_tree_resolution.gcc_dumps.dump import top_level_parts
 from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	ASSIGNMENT,
@@ -32,7 +33,6 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	type_record,
 )
 from dynamic_call_tree_resolution.gcc_dumps.writes import (
-	assembly_operands,
 	pointed_member,
 	pointee,
 	written,
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 	from dynamic_call_tree_resolution.descriptors import WriteTarget
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction, Statement
 	from dynamic_call_tree_resolution.gcc_dumps.expressions import Scope
-	from dynamic_call_tree_resolution.gcc_dumps.units import UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
 
 _RETURN: Final = re.compile(r"^return (.+)$")
 _ARITHMETIC: Final = re.compile(r"^(\S+) \+ (\S+)$")

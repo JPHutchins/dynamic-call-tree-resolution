@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 	from dynamic_call_tree_resolution.descriptors import Descriptor
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction, Statement
-	from dynamic_call_tree_resolution.gcc_dumps.units import UnitTypes
+	from dynamic_call_tree_resolution.gcc_dumps.names import UnitTypes
 	from dynamic_call_tree_resolution.model import StructureLayout
 
 _OPERATION: Final = re.compile(r" [-+*/%&|^<>=!]+ |^\(.+\) ")
