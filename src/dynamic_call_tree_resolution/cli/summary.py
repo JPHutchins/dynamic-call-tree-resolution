@@ -90,7 +90,7 @@ def summary(
 			assumed_unwritten=expansion.assumed_unwritten.changed.callers,
 			assumed_only_tracked_writes=expansion.assumed_only_tracked_writes.changed.callers,
 			assumed_upward_frame_writes=expansion.assumed_upward_frame_writes.callers,
-			hardware_roots=expansion.hardware_roots,
+			hardware_roots=expansion.hardware_roots | expansion.unproven_roots,
 		),
 	)
 	kept = in_image(

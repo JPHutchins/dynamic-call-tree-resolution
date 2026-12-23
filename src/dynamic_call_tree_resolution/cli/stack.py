@@ -244,7 +244,9 @@ def stack(
 		assumed_upward_frame_writes=expansion.assumed_upward_frame_writes.callers
 		if expansion is not None
 		else frozenset(),
-		hardware_roots=expansion.hardware_roots if expansion is not None else frozenset(),
+		hardware_roots=expansion.hardware_roots | expansion.unproven_roots
+		if expansion is not None
+		else frozenset(),
 	)
 	reports = with_interrupt_stack(expansion, graph)
 	own_graphs = own_stack_graphs(expansion, frozenset(assume_no_recursion))
@@ -300,6 +302,20 @@ def _not_in_image(names_dropped: int, expansion: Expansion) -> str:
 
 
 def with_assumed_frames(expansion: Expansion, stated: tuple[str, ...]) -> Expansion:
+	"""The graph with the stated frames.
+
+	Raises:
+		ValueError: for a function whose record is unproven, since its calls are unknown too.
+	"""
+	unproven = tuple(
+		statement
+		for statement in stated
+		if frame_key(statement.partition("=")[0]) in expansion.unproven
+	)
+	if unproven:
+		raise ValueError(
+			f"--assume-frame: nothing proves which calls are those of {unproven[0].partition('=')[0]}"
+		)
 	return replace(
 		expansion,
 		frames=(

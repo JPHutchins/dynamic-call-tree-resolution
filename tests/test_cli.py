@@ -5,7 +5,7 @@
 
 import re
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import msgspec
 import pytest
@@ -16,6 +16,7 @@ from dynamic_call_tree_resolution import (
 	AnalysisReport,
 	AnalysisSummary,
 	BoundedStack,
+	CallEdge,
 	CallSiteReport,
 	ComparisonReport,
 	EdgeKind,
@@ -27,16 +28,21 @@ from dynamic_call_tree_resolution import (
 	StackReport,
 	Unbounded,
 	UnboundedStack,
+	load,
 )
 from dynamic_call_tree_resolution.cli import analyze, compare, main, referrers, stack, summary
 from dynamic_call_tree_resolution.cli.render import render
 from dynamic_call_tree_resolution.model import Uncounted
+from dynamic_call_tree_resolution.stack_analysis import INDIRECT_CALLEE
 from tests.dctr import dctr
 from tests.expected import EXPECTED_PATHS
+from tests.records import write_records
 from tests.toolchains import FIXTURES, build_cortex_m3
 
 if TYPE_CHECKING:
 	from pathlib import Path
+
+_MAIN_CALLS_INDIRECTLY: Final = (CallEdge(caller="main", callee=INDIRECT_CALLEE),)
 
 
 def test_cli_analyze_json(fixture_elfs: dict[str, Path]) -> None:
@@ -179,13 +185,13 @@ def test_cli_stack_with_elf_expands_indirect_sites(
 	capsys: pytest.CaptureFixture[str],
 ) -> None:
 	build_directory = tmp_path / "build"
-	nested = build_directory / "zephyr" / "CMakeFiles" / "zephyr.dir"
-	nested.mkdir(parents=True)
-	(nested / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "__indirect_call" } }\n'
+	build_directory.mkdir()
+	write_records(
+		build_directory,
+		fixture_elfs["nopie"],
+		{"main": 16, "plain_target": 64},
+		_MAIN_CALLS_INDIRECTLY,
 	)
-	(nested / "main.c.su").write_text("main.c:1:1:main\t16\tstatic\n")
-	(nested / "plain.c.su").write_text("plain.c:2:1:plain_target\t64\tstatic\n")
 	stack(build_directory, elf=fixture_elfs["nopie"])
 	output = capsys.readouterr().out
 	assert output.splitlines() == [
@@ -204,10 +210,7 @@ def test_cli_stack_header_says_when_sites_are_narrowed_by_signature(
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "__indirect_call" } }\n'
-	)
-	(build_directory / "main.c.su").write_text("main.c:1:1:main\t16\tstatic\n")
+	write_records(build_directory, fixture_elfs["nopie"], {"main": 16}, _MAIN_CALLS_INDIRECTLY)
 	stack(build_directory, elf=fixture_elfs["nopie"], narrow_by_signature=True)
 	assert capsys.readouterr().out.splitlines()[0] == (
 		"resolved slots: 11 | indirect call sites: 1 | not in the image: 0 | membership: names"
@@ -222,13 +225,11 @@ def test_cli_stack_with_elf_drops_entries_the_linker_discarded(
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "plain_target" } }\n'
-	)
-	(build_directory / "main.c.su").write_text(
-		"main.c:1:1:main\t16\tstatic\n"
-		"main.c:2:1:plain_target\t64\tstatic\n"
-		"main.c:3:1:discarded_helper\t512\tstatic\n"
+	write_records(
+		build_directory,
+		fixture_elfs["nopie"],
+		{"main": 16, "plain_target": 64, "discarded_helper": 512},
+		(CallEdge(caller="main", callee="plain_target"),),
 	)
 	stack(build_directory, fixture_elfs["nopie"])
 	assert capsys.readouterr().out.splitlines() == [
@@ -246,11 +247,11 @@ def test_cli_stack_with_elf_makes_an_entry_of_what_only_discarded_functions_call
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "discarded_helper" targetname: "plain_target" } }\n'
-	)
-	(build_directory / "main.c.su").write_text(
-		"main.c:2:1:plain_target\t64\tstatic\nmain.c:3:1:discarded_helper\t512\tstatic\n"
+	write_records(
+		build_directory,
+		fixture_elfs["nopie"],
+		{"plain_target": 64, "discarded_helper": 512},
+		(CallEdge(caller="discarded_helper", callee="plain_target"),),
 	)
 	stack(build_directory, fixture_elfs["nopie"])
 	assert capsys.readouterr().out.splitlines() == [
@@ -269,17 +270,14 @@ def test_cli_stack_with_elf_makes_each_static_thread_an_entry(
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "threads.c.ci").write_text(
-		"graph: { "
-		'edge: { sourcename: "z_thread_entry" targetname: "__indirect_call" } '
-		'edge: { sourcename: "z_thread_entry" targetname: "abort_thread" } '
-		"}\n"
-	)
-	(build_directory / "threads.c.su").write_text(
-		"threads.c:8:6:z_thread_entry\t16\tstatic\n"
-		"threads.c:17:6:rom_thread\t32\tstatic\n"
-		"threads.c:23:6:escaped_thread\t48\tstatic\n"
-		"threads.c:30:6:abort_thread\t24\tstatic\n"
+	write_records(
+		build_directory,
+		fixture_elfs["threads"],
+		{"z_thread_entry": 16, "rom_thread": 32, "escaped_thread": 48, "ram_thread": 24},
+		(
+			CallEdge(caller="z_thread_entry", callee=INDIRECT_CALLEE),
+			CallEdge(caller="z_thread_entry", callee="ram_thread"),
+		),
 	)
 	stack(build_directory, fixture_elfs["threads"])
 	rows = capsys.readouterr().out.splitlines()
@@ -320,17 +318,14 @@ def test_cli_stack_with_elf_bounds_each_thread_of_a_shared_entry_by_its_own_reco
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "threads.c.ci").write_text(
-		"graph: { "
-		'edge: { sourcename: "z_thread_entry" targetname: "__indirect_call" } '
-		'edge: { sourcename: "sensor_thread" targetname: "__indirect_call" } '
-		"}\n"
-	)
-	(build_directory / "threads.c.su").write_text(
-		"threads.c:19:6:z_thread_entry\t16\tstatic\n"
-		"threads.c:28:6:sensor_thread\t32\tstatic\n"
-		"threads.c:12:6:run_small\t8\tstatic\n"
-		"threads.c:14:6:run_big\t64\tstatic\n"
+	write_records(
+		build_directory,
+		fixture_elfs["shared_threads"],
+		{"z_thread_entry": 16, "sensor_thread": 32, "run_small": 8, "run_big": 64},
+		(
+			CallEdge(caller="z_thread_entry", callee=INDIRECT_CALLEE),
+			CallEdge(caller="sensor_thread", callee=INDIRECT_CALLEE),
+		),
 	)
 	stack(build_directory, fixture_elfs["shared_threads"])
 	rows = capsys.readouterr().out.splitlines()
@@ -348,20 +343,17 @@ def test_cli_stack_with_elf_bounds_each_thread_of_a_shared_entry_by_its_own_reco
 	)
 
 
-def _signature_thread_build(tmp_path: Path) -> Path:
+def _signature_thread_build(tmp_path: Path, elf: Path) -> Path:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "signature_thread.c.ci").write_text(
-		"graph: { "
-		'edge: { sourcename: "z_thread_entry" targetname: "__indirect_call" } '
-		'edge: { sourcename: "worker" targetname: "__indirect_call" } '
-		"}\n"
-	)
-	(build_directory / "signature_thread.c.su").write_text(
-		"signature_thread.c:8:6:z_thread_entry\t16\tstatic\n"
-		"signature_thread.c:17:6:handle\t8\tstatic\n"
-		"signature_thread.c:19:6:other\t64\tstatic\n"
-		"signature_thread.c:29:6:worker\t32\tstatic\n"
+	write_records(
+		build_directory,
+		elf,
+		{"z_thread_entry": 16, "handle": 8, "other": 64, "worker": 32},
+		(
+			CallEdge(caller="z_thread_entry", callee=INDIRECT_CALLEE),
+			CallEdge(caller="worker", callee=INDIRECT_CALLEE),
+		),
 	)
 	return build_directory
 
@@ -371,7 +363,7 @@ def test_cli_stack_narrows_a_threads_site_by_its_slot_signature_only_when_asked(
 	fixture_elfs: dict[str, Path],
 	capsys: pytest.CaptureFixture[str],
 ) -> None:
-	build_directory = _signature_thread_build(tmp_path)
+	build_directory = _signature_thread_build(tmp_path, fixture_elfs["signature_thread"])
 	stack(build_directory, fixture_elfs["signature_thread"], path="worker_tid")
 	unnarrowed = capsys.readouterr().out.splitlines()[1:]
 	stack(
@@ -402,7 +394,7 @@ def test_cli_stack_json_names_the_callers_a_narrowing_resolved_only_when_asked(
 	fixture_elfs: dict[str, Path],
 	capsys: pytest.CaptureFixture[str],
 ) -> None:
-	build_directory = _signature_thread_build(tmp_path)
+	build_directory = _signature_thread_build(tmp_path, fixture_elfs["signature_thread"])
 	stack(build_directory, fixture_elfs["signature_thread"], json=True)
 	unnarrowed = _worker_bound(capsys.readouterr().out)
 	stack(build_directory, fixture_elfs["signature_thread"], json=True, narrow_by_signature=True)
@@ -560,11 +552,12 @@ def test_cli_stack_path_with_elf_names_the_indirect_edge(
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "__indirect_call" } }\n'
+	write_records(
+		build_directory,
+		fixture_elfs["nopie"],
+		{"main": 16, "plain_target": 64},
+		_MAIN_CALLS_INDIRECTLY,
 	)
-	(build_directory / "main.c.su").write_text("main.c:1:1:main\t16\tstatic\n")
-	(build_directory / "plain.c.su").write_text("plain.c:2:1:plain_target\t64\tstatic\n")
 	stack(build_directory, elf=fixture_elfs["nopie"], path="main")
 	assert capsys.readouterr().out.splitlines() == [
 		"resolved slots: 11 | indirect call sites: 1 | not in the image: 0 | membership: names",
@@ -644,7 +637,8 @@ def test_cli_stack_path_with_elf_makes_no_call_through_a_target_that_can_only_be
 ) -> None:
 	build_directory = tmp_path / "build"
 	build_directory.mkdir()
-	(build_directory / "tm.c.ci").write_text(
+	(symbol,) = load(fixture_elfs["nopie"]).function_symbols["register_tm_clones"]
+	(build_directory / f"{symbol.file}.ci").write_text(
 		'graph: { edge: { sourcename: "register_tm_clones" targetname: "__indirect_call" } }\n'
 	)
 	stack(build_directory, elf=fixture_elfs["nopie"], path="register_tm_clones")
@@ -725,13 +719,13 @@ def test_cli_stack_accepts_positional_elf(
 	capsys: pytest.CaptureFixture[str],
 ) -> None:
 	build_directory = tmp_path / "build"
-	nested = build_directory / "zephyr" / "CMakeFiles" / "zephyr.dir"
-	nested.mkdir(parents=True)
-	(nested / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "__indirect_call" } }\n'
+	build_directory.mkdir()
+	write_records(
+		build_directory,
+		fixture_elfs["nopie"],
+		{"main": 16, "plain_target": 64},
+		_MAIN_CALLS_INDIRECTLY,
 	)
-	(nested / "main.c.su").write_text("main.c:1:1:main\t16\tstatic\n")
-	(nested / "plain.c.su").write_text("plain.c:2:1:plain_target\t64\tstatic\n")
 	stack(build_directory, fixture_elfs["nopie"])
 	assert "main: unbounded, at least 80 bytes (recursion: 1, unmeasured: 13)" in (
 		capsys.readouterr().out
@@ -744,12 +738,8 @@ def test_cli_summary_expands_an_unresolved_site_to_every_address_taken_function(
 	capsys: pytest.CaptureFixture[str],
 ) -> None:
 	build_directory = tmp_path / "build"
-	nested = build_directory / "zephyr" / "CMakeFiles" / "zephyr.dir"
-	nested.mkdir(parents=True)
-	(nested / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "__indirect_call" } }\n'
-	)
-	(nested / "main.c.su").write_text("main.c:1:1:main\t16\tstatic\n")
+	build_directory.mkdir()
+	write_records(build_directory, fixture_elfs["null"], {"main": 16}, _MAIN_CALLS_INDIRECTLY)
 	summary(build_directory, fixture_elfs["null"])
 	report = msgspec.json.decode(capsys.readouterr().out, type=AnalysisSummary)
 	assert (report.entry_points, report.discarded_entry_points) == (3, 0)
@@ -763,12 +753,8 @@ def test_cli_summary_json(
 	capsys: pytest.CaptureFixture[str],
 ) -> None:
 	build_directory = tmp_path / "build"
-	nested = build_directory / "zephyr" / "CMakeFiles" / "zephyr.dir"
-	nested.mkdir(parents=True)
-	(nested / "main.c.ci").write_text(
-		'graph: { edge: { sourcename: "main" targetname: "__indirect_call" } }\n'
-	)
-	(nested / "main.c.su").write_text("main.c:1:1:main\t16\tstatic\n")
+	build_directory.mkdir()
+	write_records(build_directory, fixture_elfs["nopie"], {"main": 16}, _MAIN_CALLS_INDIRECTLY)
 	summary(build_directory, fixture_elfs["nopie"])
 	report = msgspec.json.decode(capsys.readouterr().out, type=AnalysisSummary)
 	assert report.resolved_slots == 11

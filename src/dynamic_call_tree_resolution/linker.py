@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 	from collections.abc import Iterable, Iterator, Mapping
 	from pathlib import Path
 
-	from dynamic_call_tree_resolution.callgraph import CallEdge, CallgraphFile
+	from dynamic_call_tree_resolution.callgraph import CallEdge, CallgraphFile, CallgraphNode
 	from dynamic_call_tree_resolution.stack_usage import StackUsage
 
 MAP: Final = "zephyr_final.map"
@@ -263,6 +263,8 @@ class _LinkedEdges(Struct):
 	"""One ``.ci`` file's edges, each with how the final link kept its caller."""
 
 	file: CallgraphFile
+	nodes: tuple[CallgraphNode, ...]
+	"""Without the functions the final link did not keep."""
 	edges: tuple[_LinkedEdge, ...]
 
 
@@ -317,6 +319,7 @@ def held_artifacts(
 		callgraphs=tuple(
 			replace(
 				linked_file.file,
+				nodes=linked_file.nodes,
 				edges=tuple(
 					linked.edge
 					for linked in linked_file.edges
@@ -360,6 +363,13 @@ def _linked_edges(
 	)
 	return _LinkedEdges(
 		file=file,
+		nodes=tuple(
+			node
+			for node in file.nodes
+			if not node.defined
+			or linkage(records, build_directory, file.path, node.title.rsplit(":", 1)[-1])
+			is Linkage.IN_IMAGE
+		),
 		edges=tuple(
 			_LinkedEdge(
 				edge=edge,

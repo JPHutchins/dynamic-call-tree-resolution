@@ -91,9 +91,11 @@ class _ThreadGraph(Struct):
 
 
 def register_callers(
-	image: Image, measure: CodeMeasure, sites: tuple[CallSite, ...], frames: tuple[StackUsage, ...]
+	image: Image, measure: CodeMeasure, sites: tuple[CallSite, ...], artifacts: Artifacts
 ) -> _CodeMeasures:
-	framed = frozenset(frame_key(frame.function) for frame in frames)
+	framed = frozenset(
+		map(frame_key, (*artifacts.unproven, *(frame.function for frame in artifacts.frames)))
+	)
 	sites_by_start = Counter(
 		normalized(site.caller_address, image.program.machine) for site in sites
 	)

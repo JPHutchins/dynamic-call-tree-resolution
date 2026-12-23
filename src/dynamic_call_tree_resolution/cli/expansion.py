@@ -138,7 +138,10 @@ def expand_from_elf(
 	in_image_edges = tuple(
 		edge for edge in artifacts.edges if frame_key(edge.caller) in image_functions
 	)
-	indirect_sites = sum(edge.callee == INDIRECT_CALLEE for edge in in_image_edges)
+	indirect_sites = artifacts.unproven_indirect_calls + sum(
+		edge.callee == INDIRECT_CALLEE for edge in in_image_edges
+	)
+	unproven = frozenset(map(frame_key, artifacts.unproven))
 	model = rtos_model(image.program, rtos, build_kconfig(image.elf))
 	unwritten = _named(image.program, "--assume-unwritten", assume_unwritten)
 	only_tracked = _named(image.program, "--assume-only-tracked-writes", assume_only_tracked_writes)
@@ -187,7 +190,7 @@ def expand_from_elf(
 	)
 	unresolved = unresolved_slots(image.program, resolution.assignments)
 	measure = code_measure(image.program, resolution.falls)
-	register = register_callers(image, measure, resolution.sites, artifacts.frames)
+	register = register_callers(image, measure, resolution.sites, artifacts)
 	unrecorded = unrecorded_sites(image, resolution.sites, (*in_image_edges, *register.edges))
 	graph_edges = (*artifacts.edges, *register.edges, *unrecorded)
 	complete = resolved_callers(image, resolution.sites, candidates.targets_by_caller, graph_edges)
@@ -225,7 +228,7 @@ def expand_from_elf(
 		(*expanded, *binary, *threads.edges, *nodes.edges),
 		(*artifacts.frames, *threads.frames, *nodes.frames, *register.frames),
 		hardware_roots | frozenset(exceptions.values()),
-		frozenset(),
+		unproven,
 	)
 	return Expansion(
 		expanded=(*expanded, *binary, *code.edges, *threads.edges, *nodes.edges),
@@ -239,6 +242,11 @@ def expand_from_elf(
 		),
 		threads=thread_names,
 		hardware_roots=hardware_roots,
+		unproven_roots=_uncalled(
+			artifacts.unproven - {edge.caller for edge in (*in_image_edges, *unrecorded)},
+			(*in_image_edges, *unrecorded, *binary, *code.edges, *threads.edges, *nodes.edges),
+		),
+		unproven=unproven,
 		exceptions=exceptions,
 		priority_levels=exception_priority_levels(image.elf, exceptions),
 		own_edges={
@@ -485,6 +493,11 @@ def _image_call(image: Image, call: LinkedCall) -> tuple[_ImageCall, ...]:
 		if caller is not None and caller in image.names and callee in image.names
 		else ()
 	)
+
+
+def _uncalled(functions: frozenset[str], edges: tuple[CallEdge, ...]) -> frozenset[str]:
+	called = frozenset(frame_key(edge.callee) for edge in edges)
+	return frozenset(function for function in functions if frame_key(function) not in called)
 
 
 def _binary_edges(

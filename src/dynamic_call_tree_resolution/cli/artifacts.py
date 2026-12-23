@@ -3,7 +3,6 @@
 
 """A build's call graph and frames, and the image they come from."""
 
-from functools import partial
 from typing import TYPE_CHECKING, Final
 
 from salix import Struct
@@ -11,14 +10,10 @@ from salix import Struct
 from dynamic_call_tree_resolution.callgraph import (
 	CallEdge,
 	callgraph_files,
-	node_locations,
 )
-from dynamic_call_tree_resolution.composition import flatmap
 from dynamic_call_tree_resolution.identity import (
-	Identities,
-	canonical_edges,
-	canonical_frames,
-	identities,
+	joined_by_title,
+	joined_to_image,
 	stack_names,
 )
 from dynamic_call_tree_resolution.linker import (
@@ -38,7 +33,6 @@ from dynamic_call_tree_resolution.stack_analysis import (
 from dynamic_call_tree_resolution.stack_usage import (
 	StackUsage,
 	stack_usage_files,
-	stack_usage_locations,
 )
 
 if TYPE_CHECKING:
@@ -71,6 +65,10 @@ class Expansion(Struct):
 	threads: frozenset[str]
 	hardware_roots: frozenset[str]
 	"""The handlers only the vector table holds, by their names in the stack graph."""
+	unproven_roots: frozenset[str]
+	"""The functions nothing calls, and nothing proves a record of."""
+	unproven: frozenset[str]
+	"""The frame keys of the functions that may have a record, when nothing proves whose it is."""
 	exceptions: Mapping[int, str]
 	"""Each exception's handler on an interrupt stack the RTOS model names, by exception
 	number."""
@@ -128,6 +126,10 @@ class Artifacts(Struct):
 
 	edges: tuple[CallEdge, ...]
 	frames: tuple[StackUsage, ...]
+	unproven: frozenset[str]
+	"""The functions that may have a record, when nothing proves whose it is."""
+	unproven_indirect_calls: int
+	"""The recorded calls through pointers of such functions."""
 	membership: Membership
 	held: frozenset[str]
 	"""The frame keys of the functions the artifacts hold; the linker's choice under its
@@ -155,11 +157,10 @@ def loaded(elf: Path) -> Image:
 
 
 def build_artifacts(build_directory: Path, image: Image | None) -> Artifacts:
-	known = identities(image.program, image.names) if image is not None else None
 	match linker_records(image.elf) if image is not None else None:
 		case None:
 			return _named_artifacts(
-				known,
+				image,
 				callgraph_files(build_directory),
 				stack_usage_files(build_directory),
 				Membership.NAMES,
@@ -174,7 +175,7 @@ def build_artifacts(build_directory: Path, image: Image | None) -> Artifacts:
 				stack_usage_files(build_directory),
 			)
 			return _named_artifacts(
-				known,
+				image,
 				held.callgraphs,
 				held.usages,
 				Membership.LINKER,
@@ -184,43 +185,31 @@ def build_artifacts(build_directory: Path, image: Image | None) -> Artifacts:
 
 
 def _named_artifacts(
-	known: Identities | None,
+	image: Image | None,
 	callgraphs: tuple[CallgraphFile, ...],
 	usages: tuple[StackUsageFile, ...],
 	membership: Membership,
 	dropped: Mapping[Linkage, frozenset[str]],
 	phantom_libcalls: frozenset[str],
 ) -> Artifacts:
-	edges = tuple(flatmap(partial(_named_edges, known), callgraphs))
-	frames = tuple(flatmap(partial(_named_frames, known), usages))
+	joined = (
+		joined_to_image(image.program, image.names, callgraphs, usages)
+		if image is not None
+		else joined_by_title(callgraphs, usages)
+	)
 	return Artifacts(
-		edges=edges,
-		frames=frames,
+		edges=joined.edges,
+		frames=joined.frames,
+		unproven=joined.unproven,
+		unproven_indirect_calls=joined.unproven_indirect_calls,
 		membership=membership,
 		held=frozenset(
 			(
-				*(frame_key(edge.caller) for edge in edges),
-				*(frame_key(frame.function) for frame in frames),
+				*map(frame_key, joined.unproven),
+				*(frame_key(edge.caller) for edge in joined.edges),
+				*(frame_key(frame.function) for frame in joined.frames),
 			)
 		),
 		dropped=dropped,
 		phantom_libcalls=phantom_libcalls,
-	)
-
-
-def _named_edges(known: Identities | None, file: CallgraphFile) -> tuple[CallEdge, ...]:
-	return (
-		canonical_edges(known, file.path.name.removesuffix(".ci"), node_locations(file), file.edges)
-		if known is not None
-		else file.edges
-	)
-
-
-def _named_frames(known: Identities | None, file: StackUsageFile) -> tuple[StackUsage, ...]:
-	return (
-		canonical_frames(
-			known, file.path.name.removesuffix(".su"), stack_usage_locations(file.path), file.usages
-		)
-		if known is not None
-		else file.usages
 	)
