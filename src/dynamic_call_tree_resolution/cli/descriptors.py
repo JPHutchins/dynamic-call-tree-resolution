@@ -51,21 +51,23 @@ def descriptors(
 	naming no field can reach. The file ends with a line marking it as recording every store.
 
 	Raises:
-		ValueError: for a store of a function into a record the unit's types do not describe.
+		ValueError: for a store of a function into a record or variable the unit's types do not
+			describe.
 	"""
 	described = dump_descriptors(build_directory, root.resolve())
 	for unit in described.uncovered:
 		print(_uncovered(unit), file=sys.stderr)
 	for gap in described.gaps:
 		print(
-			f"no record for {gap.at.file}:{gap.at.line}:{gap.at.column} in {gap.at.function}: "
+			f"no known type or symbol for {gap.at.file}:{gap.at.line}:{gap.at.column} in {gap.at.function}: "
 			f"{gap.statement}",
 			file=sys.stderr,
 		)
 	if described.gaps:
 		raise ValueError(
-			f"{len(described.gaps)} stores of a function have no record, so descriptors.txt "
-			"would leave their targets out: none was written"
+			f"{len(described.gaps)} stores that may be of a function are into a record or variable "
+			"that the debug information doesn't describe for certain, so descriptors.txt would leave "
+			"their targets out: none was written"
 		)
 	(output or build_directory / "zephyr" / "descriptors.txt").write_text(
 		"".join(f"{line}\n" for line in (*described.lines, *described.writes))

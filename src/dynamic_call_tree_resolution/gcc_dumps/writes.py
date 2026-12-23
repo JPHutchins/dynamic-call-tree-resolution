@@ -490,7 +490,7 @@ def _object(scope: Scope, name: str) -> WriteTarget:
 def _held(scope: Scope, name: str, declared: str | None) -> WriteTarget:
 	"""What a store to a local, parameter or function-scope static of a type writes."""
 	if declared is not None and declared.startswith("static "):
-		return Variable(symbol=variable_symbol(scope, name))
+		return Variable(symbol=variable_symbol(scope, name) or name)
 	return _pointed_record(
 		type_record(scope, declared) if declared is not None and "*" not in declared else None
 	)

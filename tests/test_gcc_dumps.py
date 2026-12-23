@@ -16,6 +16,7 @@ from typing import Final
 
 import msgspec
 import pytest
+from elftools.elf.elffile import ELFFile
 
 from dynamic_call_tree_resolution.cli import descriptors
 from dynamic_call_tree_resolution.descriptors import load_descriptors, parse_descriptors
@@ -30,9 +31,11 @@ from dynamic_call_tree_resolution.gcc_dumps.records import (
 	record_line,
 	unit_records,
 )
+from dynamic_call_tree_resolution.gcc_dumps.symbols import numbered_symbols
 from dynamic_call_tree_resolution.gcc_dumps.taken import taken_line, unit_taken
 from dynamic_call_tree_resolution.gcc_dumps.typedefs import Record
 from dynamic_call_tree_resolution.gcc_dumps.writes import EVERY_STORE, unit_writes, write_line
+from dynamic_call_tree_resolution.loader.sections import elf_symbol_table
 from dynamic_call_tree_resolution.model import (
 	EmbeddedStructMember,
 	FunctionPointerMember,
@@ -257,7 +260,7 @@ def test_a_unit_the_build_never_compiled_is_not_checked(tmp_path: Path) -> None:
 	assert (described.units, described.dumps, described.lines) == (2, 1, _PLUGIN_RECORDS)
 
 
-def test_function_scope_statics_that_share_a_name_keep_it_without_gccs_number(
+def test_function_scope_statics_that_share_a_name_are_not_told_apart(
 	tmp_path: Path,
 ) -> None:
 	source = tmp_path / "statics.c"
@@ -272,15 +275,12 @@ def test_function_scope_statics_that_share_a_name_keep_it_without_gccs_number(
 			for name in ("first", "second")
 		)
 	)
-	assert tuple(
-		line.split("\t", 6)[6]
-		for line in dump_descriptors(dumped_build(tmp_path / "build", source), tmp_path).lines
-	) == (
-		"variable\thook",
-		"variable\thook",
-		"variable\thook\tparameter\tnext",
-		"variable\thook\tparameter\tnext",
+	described = dump_descriptors(dumped_build(tmp_path / "build", source), tmp_path)
+	assert tuple(line.split("\t", 6)[6] for line in described.lines) == (
+		"other\tint (*<Txxxx>) (int)",
+		"other\tint (*<Txxxx>) (int)",
 	)
+	assert tuple(gap.at.function for gap in described.gaps) == ("first", "second")
 
 
 def test_an_object_with_rela_relocations_names_its_types_through_them(tmp_path: Path) -> None:
@@ -293,6 +293,23 @@ def test_an_object_with_rela_relocations_names_its_types_through_them(tmp_path: 
 		{"put_char", "install"} <= types.functions.keys(),
 		{"struct api", "struct driver"} <= types.layouts.keys(),
 	) == (True, True)
+
+
+def test_a_thread_local_static_is_numbered_too(tmp_path: Path) -> None:
+	(tmp_path / "x.c").write_text(
+		"".join(
+			f"int {name}(int x) {{\n\tstatic {storage}int volatile state;\n"
+			"\tstate += x;\n\treturn state;\n}\n"
+			for name, storage in {"first": "", "second": "_Thread_local "}.items()
+		)
+	)
+	subprocess.run(
+		host_cc("-c", "-O2", str(tmp_path / "x.c"), "-o", str(tmp_path / "x.o")), check=True
+	)
+	with (tmp_path / "x.o").open("rb") as stream:
+		assert tuple(
+			named.name for named in numbered_symbols(elf_symbol_table(ELFFile(stream)))
+		) == ("state", "state")
 
 
 def test_the_command_writes_where_narrow_by_field_reads(
@@ -324,10 +341,10 @@ def test_the_command_reports_each_store_it_cannot_place_and_writes_nothing(
 	monkeypatch.setattr(
 		import_module("dynamic_call_tree_resolution.cli.descriptors"), "dump_descriptors", _one_gap
 	)
-	with pytest.raises(ValueError, match="1 stores of a function have no record"):
+	with pytest.raises(ValueError, match="1 stores that may be of a function are into"):
 		descriptors(tmp_path, output=tmp_path / "out.txt")
 	assert (capsys.readouterr().err, (tmp_path / "out.txt").exists()) == (
-		"no record for a.c:3:4 in f: x_1(D)->fn = g\n",
+		"no known type or symbol for a.c:3:4 in f: x_1(D)->fn = g\n",
 		False,
 	)
 

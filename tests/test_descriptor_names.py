@@ -258,6 +258,142 @@ def test_a_parameter_hides_no_store_into_a_variable(
 	}
 
 
+@pytest.mark.parametrize(
+	("parameter", "value"),
+	[
+		pytest.param("void", "three", id="a function"),
+		pytest.param("void (*code)(void)", "code", id="a parameter"),
+		pytest.param("void", "get()", id="a result"),
+	],
+)
+def test_a_function_stored_into_a_variable_without_a_type_is_reported(
+	tmp_path: Path, parameter: str, value: str
+) -> None:
+	assert described_build(
+		tmp_path,
+		{
+			"a.c": f"{_THREE}extern void (*hook)(void);\nextern int count;\nvoid (*get(void))(void);\n"
+			f"void install({parameter});\nvoid install({parameter}) {{\n"
+			f"\thook = {value};\n\tcount = 1;\n}}\n"
+		},
+		"-g1",
+	) == {"gap\tinstall", "write\tinstall\tvariable\thook", "write\tinstall\tvariable\tcount"}
+
+
+_LABELLED_EXTERN: Final = (
+	'void fire(void);\nvoid fire(void) {\n\textern void (*volatile hook)(void) __asm__("label");\n'
+	"\thook();\n}\n"
+)
+_ANOTHER_STATIC: Final = (
+	"void fire(void);\nvoid fire(void) {\n\tstatic void (*volatile hook)(void);\n"
+	"\tif (hook) {\n\t\thook();\n\t}\n}\n"
+)
+
+
+@pytest.mark.parametrize(
+	("beside", "stored", "expected"),
+	[
+		pytest.param(
+			_LABELLED_EXTERN,
+			"three",
+			{
+				"site\tfire\tvariable\tlabel",
+				"site\tinstall\tother\tvoid (*<Txxxx>) (void)",
+				"store\tinstall\tvariable\thook.0\tfunction\tthree",
+				"store\tinstall\tvariable\tlabel\tfunction\tthree",
+				"write\tinstall\tunknown",
+			},
+			id="beside a labelled extern",
+		),
+		pytest.param(
+			_ANOTHER_STATIC,
+			"three",
+			{
+				"site\tfire\tother\tvoid (*<Txxxx>) (void)",
+				"site\tinstall\tother\tvoid (*<Txxxx>) (void)",
+				"gap\tinstall",
+				"write\tinstall\tvariable\thook",
+			},
+			id="beside another static of its name",
+		),
+		pytest.param(
+			_ANOTHER_STATIC,
+			"0",
+			{
+				"site\tfire\tother\tvoid (*<Txxxx>) (void)",
+				"site\tinstall\tother\tvoid (*<Txxxx>) (void)",
+				"write\tinstall\tvariable\thook",
+			},
+			id="set to null beside another",
+		),
+	],
+)
+def test_a_static_has_its_own_name_or_none(
+	tmp_path: Path, beside: str, stored: str, expected: set[str]
+) -> None:
+	assert (
+		described_build(
+			tmp_path,
+			{
+				"a.c": f"{_THREE}{beside}void install(int n);\nvoid install(int n) {{\n"
+				f"\tstatic void (*volatile hook)(void);\n\tif (n) {{\n\t\thook = {stored};\n\t}}\n"
+				"\tif (hook) {\n\t\thook();\n\t}\n}\n"
+			},
+		)
+		== expected
+	)
+
+
+@pytest.mark.parametrize(
+	("before", "body", "variable"),
+	[
+		pytest.param(
+			"",
+			"\tstatic void (*volatile hook)(void);\n\tif (hook) {\n\t\thook();\n\t}\n\thook = three;\n",
+			"hook.0",
+			id="a static",
+		),
+		pytest.param(
+			"static void (*volatile hook)(void);\nstatic inline void set(void) {\n\thook = three;\n}\n",
+			"\tif (hook) {\n\t\tset();\n\t}\n",
+			"hook",
+			id="a file's, behind a parameter",
+		),
+		pytest.param(
+			"static void (*volatile hook_1)(void);\n"
+			"static inline void set(void) {\n\thook_1 = three;\n}\n",
+			"\tif (hook) {\n\t\tset();\n\t}\n",
+			"hook_1",
+			id="a file's, like a version of a parameter",
+		),
+		pytest.param(
+			"void (*volatile hook$a)(void);\n",
+			"\tif (hook) {\n\t\thook$a = three;\n\t}\n",
+			"hook$a",
+			id="a file's, with a dollar sign",
+		),
+	],
+)
+def test_debug_information_without_locals_places_no_function_in_a_variable(
+	tmp_path: Path, before: str, body: str, variable: str
+) -> None:
+	parameter = "void" if variable == "hook.0" else "int hook"
+	sources = {
+		"a.c": f"{_THREE}{before}void install({parameter});\nvoid install({parameter}) {{\n{body}}}\n"
+	}
+	(tmp_path / "typed").mkdir()
+	(tmp_path / "untyped").mkdir()
+	assert (
+		f"store\tinstall\tvariable\t{variable}\tfunction\tthree"
+		in described_build(tmp_path / "typed", sources),
+		{
+			line
+			for line in described_build(tmp_path / "untyped", sources, "-g1")
+			if line.startswith(("gap", "store"))
+		},
+	) == (True, {"gap\tinstall"})
+
+
 def test_a_call_that_two_functions_of_one_name_may_answer_hands_its_pointers_on(
 	tmp_path: Path,
 ) -> None:

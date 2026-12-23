@@ -38,6 +38,7 @@ from dynamic_call_tree_resolution.gcc_dumps.expressions import (
 	is_ssa,
 	is_variable,
 	member_record,
+	names_variable,
 	possible_types,
 	record_layout,
 	split_member,
@@ -57,6 +58,9 @@ if TYPE_CHECKING:
 
 _OPERATION: Final = re.compile(r" [-+*/%&|^<>=!]+ |^\(.+\) ")
 _UID: Final = re.compile(r"<([TD])[0-9a-f]+>")
+_NULLS: Final = frozenset(("0B", "0"))
+_UNTYPED: Final[frozenset[str | None]] = frozenset((None, "void"))
+"""What stands for a type that the debug information leaves out, as ``-g1`` does."""
 
 
 class Located(Struct):
@@ -187,24 +191,51 @@ def _store(scope: Scope, at: Located, target: str, value: str) -> tuple[DumpReco
 			if _function_pointer_member(layout, member.member)
 			else ()
 		)
-	return (
-		tuple(
+	symbols = _stored_symbols(scope, target)
+	if symbols:
+		return tuple(
 			StoreRecord(at=at, place=Variable(symbol=symbol), value=_describe(scope, value))
-			for symbol in sorted(
-				{variable_symbol(scope, target)}
-				| ({file_scope_symbol(scope, target)} if hides_variable(scope, target) else set())
-			)
+			for symbol in sorted(symbols)
 		)
-		if is_variable(scope, target) and _may_be_code(scope, target)
+	return (
+		(Gap(at=at, statement=f"{target} = {value}"),)
+		if names_variable(scope, target) and _unplaced_code(scope, target, value)
 		else ()
 	)
+
+
+def _stored_symbols(scope: Scope, target: str) -> frozenset[str]:
+	"""Every variable that a function pointer's name may stand for: none, unless each is known."""
+	if not (scope.types.typed and is_variable(scope, target) and _may_be_code(scope, target)):
+		return frozenset()
+	symbol = variable_symbol(scope, target)
+	if symbol is None:
+		return frozenset()
+	return (
+		frozenset((symbol, file_scope_symbol(scope, target)))
+		if hides_variable(scope, target)
+		else frozenset((symbol,))
+	)
+
+
+def _unplaced_code(scope: Scope, target: str, value: str) -> bool:
+	"""Whether a store that names no known variable may store a function.
+
+	GCC loads a variable only into a version of a local, never into another variable.
+	"""
+	if is_ssa(scope, target) and value not in scope.types.functions and not is_ssa(scope, value):
+		return False
+	return (
+		_code(scope, value)
+		and (not scope.types.typed or not _UNTYPED.isdisjoint(possible_types(scope, target)))
+	) or (not is_ssa(scope, target) and _may_be_code(scope, target) and value not in _NULLS)
 
 
 def _describe(scope: Scope, value: str) -> Descriptor:
 	named = NAMED_SSA.match(value)
 	symbol = function_symbol(scope, value)
 	source = scope.definitions.get(value)
-	if value in ("0B", "0"):
+	if value in _NULLS:
 		return Null()
 	if named is not None and named.group(2) and named.group(1) in scope.function.parameters:
 		return Parameter(name=named.group(1))
@@ -237,13 +268,22 @@ def _loaded(scope: Scope, value: str, source: str) -> Descriptor:
 			if isinstance(record, Record)
 			else _other(scope, value)
 		)
-	if is_variable(scope, source) and is_certain(scope, source):
-		return Variable(symbol=variable_symbol(scope, source))
+	variable = _loaded_symbol(scope, source)
+	element = _loaded_symbol(scope, array) if array is not None else None
+	if variable is not None:
+		return Variable(symbol=variable)
 	if array == EXPRESSION:
 		return Element(array=array)
-	if array is not None and is_variable(scope, array) and is_certain(scope, array):
-		return Element(array=variable_symbol(scope, array))
-	return _other(scope, value)
+	return Element(array=element) if element is not None else _other(scope, value)
+
+
+def _loaded_symbol(scope: Scope, name: str) -> str | None:
+	"""The one variable a name stands for, if it is known."""
+	return (
+		variable_symbol(scope, name)
+		if is_variable(scope, name) and is_certain(scope, name)
+		else None
+	)
 
 
 def _function_pointer_member(layout: StructureLayout, member: str) -> bool:

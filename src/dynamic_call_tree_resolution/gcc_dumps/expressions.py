@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 _TEMPORARY: Final = re.compile(r"^_\d+$")
 NAMED_SSA: Final = re.compile(r"^([A-Za-z_][\w.$]*)_\d+(\(D\))?$")
+_C_NAME: Final = re.compile(r"^(?!_\d+$)[A-Za-z_][\w$]*$")
+"""A name of the source: GCC's own temporaries have a dot, or a number alone."""
 _IDENTIFIER: Final = re.compile(r"^[A-Za-z_][\w.$]*$")
 CALL: Final = re.compile(r"^(?:.+? = )?(\S+) \((.*)\)$")
 ASSIGNMENT: Final = re.compile(r"^(.+?) = (.+)$")
@@ -244,10 +246,15 @@ def is_variable(scope: Scope, text: str) -> bool:
 	)
 
 
-def variable_symbol(scope: Scope, variable: str) -> str:
-	"""A variable's symbol: a function-scope static's is numbered, ``hook.0``."""
+def names_variable(scope: Scope, text: str) -> bool:
+	"""Whether a statement may name a variable: untyped debug information leaves some of them out."""
+	return is_variable(scope, text) if scope.types.typed else _C_NAME.match(text) is not None
+
+
+def variable_symbol(scope: Scope, variable: str) -> str | None:
+	"""A variable's symbol: a function-scope static's is numbered, ``hook.0``, or not known."""
 	return (
-		scope.types.statics.get(variable, variable)
+		scope.types.statics.get(variable)
 		if is_static(scope, variable)
 		else file_scope_symbol(scope, variable)
 	)

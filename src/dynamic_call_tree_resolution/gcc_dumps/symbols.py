@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import partial
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Final
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 
 	from dynamic_call_tree_resolution.gcc_dumps.dump import DumpFunction
 
+_NUMBERED: Final = re.compile(r"^[A-Za-z_][\w$]*\.\d+$")
 _BUILTIN_PREFIX: Final = "__builtin_"
 _OPERAND_OFFSET: Final = 2
 """From a location's offset to its address: the block's length, then ``DW_OP_addr``."""
@@ -184,6 +186,15 @@ def variable_symbol_at(variables: ObjectVariables, die: DIE) -> frozenset[str]:
 		)
 		if isinstance(section, int)
 		else frozenset()
+	)
+
+
+def numbered_symbols(symtab: SymbolTableSection | None) -> Iterator[NamedSymbol]:
+	"""Each symbol that GCC numbers, as it does a function-scope static's, by the name before it."""
+	return (
+		NamedSymbol(name=symbol.name.rsplit(".", 1)[0], symbol=symbol.name)
+		for symbol in table_symbols(symtab)
+		if symbol["st_info"]["type"] in ("STT_OBJECT", "STT_TLS") and _NUMBERED.match(symbol.name)
 	)
 
 

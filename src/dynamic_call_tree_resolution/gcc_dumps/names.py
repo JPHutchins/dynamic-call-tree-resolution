@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from enum import IntEnum
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Final
 
 from elftools.elf.elffile import ELFFile
@@ -19,7 +20,9 @@ from dynamic_call_tree_resolution.gcc_dumps.symbols import (
 	function_symbols,
 	grouped_symbols,
 	label_name,
+	numbered_symbols,
 	object_variables,
+	table_symbols,
 	variable_symbol_at,
 )
 from dynamic_call_tree_resolution.gcc_dumps.typedefs import (
@@ -78,6 +81,8 @@ class UnitTypes(Struct):
 	"""Each file-scope variable's symbol."""
 	statics: Mapping[str, str]
 	"""The symbol of each function-scope static whose name no other one in the unit shares."""
+	typed: bool = True
+	"""Whether the debug information describes types and locals, which ``-g1`` leaves out."""
 	ambiguous: frozenset[str] = frozenset()
 	"""The typedefs, tags and layout keys that can each stand for two records."""
 	function_members: frozenset[str] = frozenset()
@@ -104,6 +109,7 @@ def unit_types(object_path: Path, functions: Iterable[DumpFunction]) -> UnitType
 		_check_types(object_path, dies)
 		layouts = structure_layouts(dwarf)
 		located = object_variables(elf)
+		typed = any("DW_AT_type" in die.attributes for die in dies)
 		variables = tuple(die for die in dies if die.tag == "DW_TAG_variable")
 		outermost = frozenset(
 			die.offset
@@ -124,7 +130,18 @@ def unit_types(object_path: Path, functions: Iterable[DumpFunction]) -> UnitType
 			},
 			functions=function_symbols(dies, functions),
 			symbols=_file_scope(file_scope, located),
-			statics=_statics((die for die in variables if die.offset not in outermost), located),
+			statics=_statics(
+				(
+					die
+					for die in variables
+					if die.offset not in outermost and "DW_AT_declaration" not in die.attributes
+				),
+				located,
+				frozenset()
+				if typed
+				else frozenset(symbol.name for symbol in table_symbols(located.symtab)),
+			),
+			typed=typed,
 			ambiguous=ambiguous_types(dies),
 			function_members=frozenset(map(die_name, filter(_function_pointer, dies))),
 			unnamed=unnamed_records(dwarf, dies, layouts),
@@ -199,10 +216,25 @@ def _file_scope(dies: Iterable[DIE], variables: ObjectVariables) -> Mapping[str,
 	return {name: name if name in symbols[name] else min(symbols[name]) for name in symbols}
 
 
-def _statics(dies: Iterable[DIE], variables: ObjectVariables) -> Mapping[str, str]:
-	"""Each function-scope static's symbol, by its name: GCC numbers the symbol, ``hook.0``."""
-	symbols = grouped_symbols(flatmap(partial(_variable_symbols, variables), dies))
-	return {name: min(symbols[name]) for name in symbols if len(symbols[name]) == 1}
+def _statics(
+	dies: Iterable[DIE], variables: ObjectVariables, file_scope: frozenset[str]
+) -> Mapping[str, str]:
+	"""Each function-scope static's symbol, by its name: GCC numbers the symbol, ``hook.0``.
+
+	Without a number a symbol is a file-scope variable's, whose name inlining can bring into the
+	function: ``file_scope`` has those that the debug information leaves out.
+	"""
+	symbols = grouped_symbols(
+		chain(
+			numbered_symbols(variables.symtab),
+			flatmap(partial(_variable_symbols, variables), dies),
+		)
+	)
+	return {
+		name: min(symbols[name])
+		for name in symbols
+		if len(symbols[name]) == 1 and name not in file_scope
+	}
 
 
 def _variable_symbols(variables: ObjectVariables, die: DIE) -> Iterable[NamedSymbol]:
