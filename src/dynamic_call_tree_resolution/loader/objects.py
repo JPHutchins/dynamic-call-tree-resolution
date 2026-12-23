@@ -18,6 +18,7 @@ from dynamic_call_tree_resolution.loader.dwarf import (
 	plus_uconst,
 	string_value,
 )
+from dynamic_call_tree_resolution.loader.hidden_code import with_hidden_code
 from dynamic_call_tree_resolution.loader.layouts import (
 	FunctionPointer,
 	Skipped,
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 	from elftools.elf.sections import SymbolTableSection
 
-	from dynamic_call_tree_resolution.model import ByteOrder
+	from dynamic_call_tree_resolution.model import ByteOrder, StructureLayout
 
 
 _FUNCTION_SCOPES: Final = frozenset(
@@ -134,6 +135,7 @@ def _placed_variable(die: DIE, pointer_size: int, byte_order: ByteOrder) -> Plac
 			address=address,
 			type_name=layout_name(die_type(typed)),
 			signature=_object_signature(typed),
+			type_die=die_type(typed),
 			type_size=type_size(die_type(typed)),
 			in_function=_in_function(die),
 			completes_declaration=declared is not die,
@@ -196,6 +198,8 @@ def merge_objects(
 	symbols: Mapping[Address, tuple[DataSymbol, ...]],
 	variables: Mapping[Address, tuple[PlacedVariable, ...]],
 	declaration_types: Mapping[str, str],
+	layouts: Mapping[str, StructureLayout],
+	pointer_size: int,
 ) -> dict[Address, DataObject]:
 	symbol_objects = {
 		address: _symbol_object(max(here, key=symbol_size), declaration_types)
@@ -203,12 +207,8 @@ def merge_objects(
 			symbol for symbol in chain.from_iterable(symbols.values()) if symbol.is_object
 		).items()
 	}
-	claims = _by_address(
-		unhidden(
-			tuple(flatmap(partial(claims_at, symbols), variables.values())),
-			symbol_objects.values(),
-		)
-	)
+	placed = tuple(flatmap(partial(claims_at, symbols), variables.values()))
+	claims = _by_address(unhidden(placed, symbol_objects.values()))
 	objects = {
 		**symbol_objects,
 		**{
@@ -221,7 +221,13 @@ def merge_objects(
 		for address, here in claims.items()
 		if not all(claim.variable.completes_declaration for claim in here)
 	)
-	return {**{address: objects[address] for address in undeclared}, **objects}
+	return with_hidden_code(
+		{**{address: objects[address] for address in undeclared}, **objects},
+		tuple(claim.variable for claim in placed),
+		symbols,
+		layouts,
+		pointer_size,
+	)
 
 
 def _symbol_object(symbol: DataSymbol, declaration_types: Mapping[str, str]) -> DataObject:

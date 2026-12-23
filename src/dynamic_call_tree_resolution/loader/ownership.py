@@ -22,6 +22,8 @@ from dynamic_call_tree_resolution.points_to.objects import covering_object, obje
 if TYPE_CHECKING:
 	from collections.abc import Iterable, Mapping
 
+	from elftools.dwarf.die import DIE
+
 
 class DataSymbol(Struct):
 	"""A symbol that may name data."""
@@ -41,6 +43,7 @@ class PlacedVariable(Struct):
 	address: Address
 	type_name: str
 	signature: FunctionSignature | None
+	type_die: DIE | None
 	type_size: int | None
 	in_function: bool
 	completes_declaration: bool
@@ -129,6 +132,10 @@ def object_at(claims: tuple[Claim, ...], symbol_object: DataObject | None) -> Da
 	)
 
 
+def symbol_size(symbol: DataSymbol) -> int:
+	return symbol.size
+
+
 def _renamed(claim: Claim, unnamed: DataSymbol) -> bool:
 	"""Whether the symbol may be the variable's under another name, as an asm label gives it."""
 	return (
@@ -139,19 +146,15 @@ def _renamed(claim: Claim, unnamed: DataSymbol) -> bool:
 	)
 
 
-def symbol_size(symbol: DataSymbol) -> int:
-	return symbol.size
-
-
 def _own_symbol(variable: PlacedVariable, here: Iterable[DataSymbol]) -> DataSymbol | None:
 	return max(
-		(symbol for symbol in here if _names(symbol.name, variable)),
+		(symbol for symbol in here if is_named_for(symbol.name, variable)),
 		key=symbol_size,
 		default=None,
 	)
 
 
-def _names(symbol_name: str, variable: PlacedVariable) -> bool:
+def is_named_for(symbol_name: str, variable: PlacedVariable) -> bool:
 	"""Whether a compiler gives the variable a symbol of this name.
 
 	>>> def named(name, linkage_name=None, in_function=False):
@@ -161,17 +164,18 @@ def _names(symbol_name: str, variable: PlacedVariable) -> bool:
 	...         address=Address(0),
 	...         type_name="int",
 	...         signature=None,
+	...         type_die=None,
 	...         type_size=4,
 	...         in_function=in_function,
 	...         completes_declaration=False,
 	...     )
-	>>> [_names(name, named("ops")) for name in ("ops", "ops.0", "start.ops", "_ZL3ops")]
+	>>> [is_named_for(name, named("ops")) for name in ("ops", "ops.0", "start.ops", "_ZL3ops")]
 	[True, True, True, True]
-	>>> [_names(name, named("ops")) for name in ("other", "ops_table", "_ZL13ops_table_abc")]
+	>>> [is_named_for(name, named("ops")) for name in ("other", "ops_table", "_ZL13ops_table_abc")]
 	[False, False, False]
-	>>> _names("other", named("ops", "other"))
+	>>> is_named_for("other", named("ops", "other"))
 	True
-	>>> [_names(name, named("ops", in_function=True)) for name in ("ops", "ops.0", "start.ops")]
+	>>> [is_named_for(name, named("ops", in_function=True)) for name in ("ops", "ops.0", "start.ops")]
 	[False, True, True]
 	"""
 	return (

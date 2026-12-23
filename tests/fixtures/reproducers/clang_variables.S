@@ -36,6 +36,16 @@ _ZN1A8handlersB2v2E:
 	.size _ZZL3useILi7EEiiE5calls.0, 8
 _ZZL3useILi7EEiiE5calls.0:
 	.4byte opened, opened
+	.type first_half, %object
+	.size first_half, 4
+first_half:
+	.type whole, %object
+	.size whole, 8
+whole:
+	.4byte closed, opened
+	.type pair, %object
+pair:
+	.4byte opened, closed
 
 	.section .debug_abbrev, "", %progbits
 abbreviations:
@@ -66,6 +76,10 @@ abbreviations:
 	.uleb128 0x49, 0x13
 	.uleb128 0x37, 0x0b
 	.uleb128 0, 0
+	.uleb128 14, 0x21
+	.byte 0
+	.uleb128 0x49, 0x13
+	.uleb128 0, 0
 	.uleb128 7, 0x13
 	.byte 1
 	.uleb128 0x03, 0x08
@@ -76,6 +90,12 @@ abbreviations:
 	.uleb128 0x03, 0x08
 	.uleb128 0x49, 0x13
 	.uleb128 0x38, 0x0b
+	.uleb128 0, 0
+	.uleb128 13, 0x0d
+	.byte 0
+	.uleb128 0x03, 0x08
+	.uleb128 0x49, 0x13
+	.uleb128 0x38, 0x18
 	.uleb128 0, 0
 	.uleb128 9, 0x34
 	.byte 0
@@ -139,9 +159,58 @@ ops_type:
 	.4byte pointer_array_type - unit
 	.byte 0
 	.byte 0
+endless_array_type:
+	.uleb128 5
+	.4byte pointer_type - unit
+	.uleb128 14
+	.4byte int_type - unit
+	.byte 0
+single_type:
+	.uleb128 7
+	.asciz "single"
+	.byte 4
+	.uleb128 8
+	.asciz "run"
+	.4byte pointer_type - unit
+	.byte 0
+	.byte 0
+	.uleb128 9
+	.asciz "endless"
+	.4byte endless_array_type - unit
+	.uleb128 5
+	.byte 0x03
+	.4byte whole
+	.uleb128 9
+	.asciz "pair"
+	.4byte single_type - unit
+	.uleb128 5
+	.byte 0x03
+	.4byte pair
+	.uleb128 9
+	.asciz "pair_of_pointers"
+	.4byte pointer_array_type - unit
+	.uleb128 5
+	.byte 0x03
+	.4byte pair
 	.uleb128 9
 	.asciz "table"
 	.4byte pointer_array_type - unit
+	.uleb128 5
+	.byte 0x03
+	.4byte table
+unplaced_type:
+	.uleb128 7
+	.asciz "unplaced"
+	.byte 8
+	.uleb128 13
+	.asciz "run"
+	.4byte pointer_type - unit
+	.uleb128 2
+	.byte 0x34, 0x22
+	.byte 0
+	.uleb128 9
+	.asciz "view"
+	.4byte unplaced_type - unit
 	.uleb128 5
 	.byte 0x03
 	.4byte table

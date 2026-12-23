@@ -202,6 +202,22 @@ def test_bytes_the_layouts_cannot_walk_are_unwalked(
 	] == [unwalked]
 
 
+def test_an_object_that_may_hide_code_may_hold_any_record() -> None:
+	assert tuple(
+		object_placements(
+			{"struct leaf": _LEAF},
+			DataObject(
+				name="held",
+				address=Address(0x100),
+				size=16,
+				type_name="struct leaf",
+				signature=None,
+				may_hide_code=True,
+			),
+		)
+	) == (Unwalked(reason=UnwalkedReason.HIDDEN_CODE, offset=0),)
+
+
 def test_an_object_of_scalars_or_pointers_holds_no_record() -> None:
 	assert [
 		tuple(

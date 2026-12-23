@@ -227,13 +227,13 @@ def _array_kind(array_die: DIE) -> _Array | Skipped | None:
 	if element is None:
 		return None
 	stride = type_size(die_type(array_die))
-	counts = _known_counts(array_die)
+	counts = known_counts(array_die)
 	if not stride or counts is None:
 		return Skipped(reason=SkipReason.UNSIZED_ARRAY)
 	return _nested_array(counts, stride, element)
 
 
-def _known_counts(array_die: DIE) -> tuple[int, ...] | None:
+def known_counts(array_die: DIE) -> tuple[int, ...] | None:
 	counts = _array_counts(array_die)
 	return tuple(count for count in counts if count) if counts and all(counts) else None
 
@@ -399,7 +399,7 @@ def _held_member(member_die: DIE) -> _HeldMember:
 	return _HeldMember(
 		die=member_die,
 		name=_member_name(member_die),
-		offset=_member_offset(member_die),
+		offset=member_offset(member_die),
 		type_die=type_die,
 		type_size=size,
 		layout=_own_layout(type_die),
@@ -426,7 +426,7 @@ def _embedded_members(struct_die: DIE) -> Iterator[Member]:
 
 
 def _embedded_member(member_die: DIE) -> Member | None:
-	offset = _member_offset(member_die)
+	offset = member_offset(member_die)
 	return (
 		_member(_member_kind(die_type(member_die)), _member_name(member_die), offset)
 		if offset is not None
@@ -612,7 +612,7 @@ def _member_name(member_die: DIE) -> str | None:
 	return None if name_attribute is None else string_value(name_attribute)
 
 
-def _member_offset(member_die: DIE) -> int | None:
+def member_offset(member_die: DIE) -> int | None:
 	location = member_die.attributes.get("DW_AT_data_member_location")
 	if location is None:
 		return 0
