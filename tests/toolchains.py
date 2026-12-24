@@ -96,6 +96,30 @@ def cortex_m3_unit(*flags: str) -> tuple[str, ...]:
 	return ("arm-none-eabi-gcc", "-mcpu=cortex-m3", "-mthumb", *_CC_FLAGS, "-c", *flags)
 
 
+def build_cortex_m3_unit(source: Path, output: Path, *flags: str) -> Path:
+	compiler = (
+		(
+			"arm-none-eabi-g++",
+			"-mcpu=cortex-m3",
+			"-mthumb",
+			"-Wall",
+			"-Wextra",
+			"-Werror",
+			"-ffreestanding",
+			"-fno-exceptions",
+			"-fno-rtti",
+			"-fno-unwind-tables",
+			"-c",
+		)
+		if source.suffix == ".cpp"
+		else cortex_m3_unit(f"-I{FIXTURES}", "-ffreestanding")
+	)
+	subprocess.run(
+		[*compiler, *flags, str(source), "-o", str(output)], check=True, capture_output=True
+	)
+	return output
+
+
 def cortex_a15_cc(*flags: str) -> tuple[str, ...]:
 	return (
 		"arm-none-eabi-gcc",

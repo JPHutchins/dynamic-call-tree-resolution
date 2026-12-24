@@ -84,7 +84,7 @@ def test_an_object_places_every_record_it_holds(fixture_elfs: dict[str, Path]) -
 	objects = {data_object.name: data_object for data_object in program.objects.values()}
 	placed = {
 		name: tuple(object_placements(program.layouts, objects[name]))
-		for name in ("nodes", "rows", "arms", "counter", "leaves")
+		for name in ("nodes", "rows", "ended", "arms", "counter", "leaves")
 	}
 	assert {name: Counter(map(_kind_of, placements)) for name, placements in placed.items()} == {
 		"nodes": Counter(
@@ -97,6 +97,7 @@ def test_an_object_places_every_record_it_holds(fixture_elfs: dict[str, Path]) -
 			}
 		),
 		"rows": Counter({"struct leaf": 4, "struct rows": 1, UnwalkedReason.UNSIZED_ARRAY: 1}),
+		"ended": Counter({"struct leaf": 1, "struct ended": 1, UnwalkedReason.UNSIZED_ARRAY: 1}),
 		"arms": Counter(
 			{
 				"struct leaf": 10,
@@ -199,6 +200,22 @@ def test_bytes_the_layouts_cannot_walk_are_unwalked(
 		for placement in object_placements(layouts, data_object)
 		if isinstance(placement, Unwalked)
 	] == [unwalked]
+
+
+def test_an_object_that_may_hide_code_may_hold_any_record() -> None:
+	assert tuple(
+		object_placements(
+			{"struct leaf": _LEAF},
+			DataObject(
+				name="held",
+				address=Address(0x100),
+				size=16,
+				type_name="struct leaf",
+				signature=None,
+				may_hide_code=True,
+			),
+		)
+	) == (Unwalked(reason=UnwalkedReason.HIDDEN_CODE, offset=0),)
 
 
 def test_an_object_of_scalars_or_pointers_holds_no_record() -> None:

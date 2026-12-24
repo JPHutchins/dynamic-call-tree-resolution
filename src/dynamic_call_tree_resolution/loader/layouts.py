@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from itertools import chain
 from math import prod
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING, Final, assert_never
 
 from salix import Struct, replace
 
@@ -47,6 +47,9 @@ if TYPE_CHECKING:
 	from elftools.dwarf.dwarfinfo import DWARFInfo
 
 	from dynamic_call_tree_resolution.model import Member
+
+
+_UNSIGNED_MINUS_ONES: Final = frozenset({0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF})
 
 
 def function_signature(die: DIE) -> FunctionSignature:
@@ -223,20 +226,25 @@ def _array_kind(array_die: DIE) -> _Array | Skipped | None:
 	element = _member(_member_kind(die_type(array_die)), None, 0)
 	if element is None:
 		return None
-	stride = _byte_size(strip_qualifiers(die_type(array_die)))
-	counts = _known_counts(array_die)
+	stride = type_size(die_type(array_die))
+	counts = known_counts(array_die)
 	if not stride or counts is None:
 		return Skipped(reason=SkipReason.UNSIZED_ARRAY)
 	return _nested_array(counts, stride, element)
 
 
-def _known_counts(array_die: DIE) -> tuple[int, ...] | None:
-	counts = tuple(
+def known_counts(array_die: DIE) -> tuple[int, ...] | None:
+	counts = _array_counts(array_die)
+	return tuple(count for count in counts if count) if counts and all(counts) else None
+
+
+def _array_counts(array_die: DIE) -> tuple[int | None, ...]:
+	"""How many elements each dimension has; None for one DWARF gives no bound."""
+	return tuple(
 		_subrange_count(child)
 		for child in array_die.iter_children()
 		if child.tag == "DW_TAG_subrange_type"
 	)
-	return tuple(count for count in counts if count) if counts and all(counts) else None
 
 
 def _nested_array(counts: tuple[int, ...], stride: int, element: Member) -> _Array:
@@ -250,10 +258,24 @@ def _nested_array(counts: tuple[int, ...], stride: int, element: Member) -> _Arr
 
 
 def _subrange_count(subrange: DIE) -> int | None:
-	count = _constant(subrange.attributes.get("DW_AT_count"))
-	upper = _constant(subrange.attributes.get("DW_AT_upper_bound"))
-	lower = _constant(subrange.attributes.get("DW_AT_lower_bound")) or 0
-	return count if count is not None else None if upper is None else upper - lower + 1
+	return _element_count(
+		_constant(subrange.attributes.get("DW_AT_count")),
+		_constant(subrange.attributes.get("DW_AT_lower_bound")) or 0,
+		_constant(subrange.attributes.get("DW_AT_upper_bound")),
+	)
+
+
+def _element_count(count: int | None, lower: int, upper: int | None) -> int | None:
+	"""How many elements the bounds hold: g++ writes an empty array's upper one as an unsigned -1.
+
+	>>> _element_count(3, 0, None), _element_count(None, 0, 2), _element_count(None, 0, None)
+	(3, 3, None)
+	>>> _element_count(None, 0, -1), _element_count(None, 0, 0xFFFFFFFF)
+	(0, 0)
+	"""
+	if count is not None:
+		return count
+	return None if upper is None else 0 if upper in _UNSIGNED_MINUS_ONES else upper - lower + 1
 
 
 def _constant(attribute: AttributeValue | None) -> int | None:
@@ -373,15 +395,15 @@ def _member_dies(struct_die: DIE) -> Iterator[DIE]:
 
 def _held_member(member_die: DIE) -> _HeldMember:
 	type_die = die_type(member_die)
-	type_size = _type_size(type_die)
+	size = _member_size(type_die)
 	return _HeldMember(
 		die=member_die,
 		name=_member_name(member_die),
-		offset=_member_offset(member_die),
+		offset=member_offset(member_die),
 		type_die=type_die,
-		type_size=type_size,
+		type_size=size,
 		layout=_own_layout(type_die),
-		elements=_record_array(type_die, type_size),
+		elements=_record_array(type_die, size),
 	)
 
 
@@ -404,7 +426,7 @@ def _embedded_members(struct_die: DIE) -> Iterator[Member]:
 
 
 def _embedded_member(member_die: DIE) -> Member | None:
-	offset = _member_offset(member_die)
+	offset = member_offset(member_die)
 	return (
 		_member(_member_kind(die_type(member_die)), _member_name(member_die), offset)
 		if offset is not None
@@ -543,21 +565,36 @@ def _held_record(type_die: DIE | None) -> str | _Definition | None:
 	)
 
 
-def _type_size(type_die: DIE | None) -> int | None:
+def _member_size(type_die: DIE | None) -> int | None:
+	"""A member's size; None for an empty array, which may be a flexible one."""
+	size = type_size(type_die)
+	return None if size == 0 and _array_element(type_die) is not None else size
+
+
+def type_size(type_die: DIE | None) -> int | None:
 	unqualified = strip_qualifiers(type_die)
-	return (
-		_array_size(unqualified)
-		if unqualified is not None
-		and unqualified.tag == "DW_TAG_array_type"
-		and "DW_AT_byte_size" not in unqualified.attributes
-		else _byte_size(unqualified)
-	)
+	if unqualified is None:
+		return None  # pragma: no cover
+	byte_size = _byte_size(unqualified)
+	if byte_size is not None:
+		return byte_size
+	match unqualified.tag:
+		case "DW_TAG_array_type":
+			return _product((type_size(die_type(unqualified)), *_array_counts(unqualified)))
+		case "DW_TAG_pointer_type" | "DW_TAG_reference_type" | "DW_TAG_rvalue_reference_type":
+			return unqualified.cu["address_size"]
+		case _:
+			return None
 
 
-def _array_size(array_die: DIE) -> int | None:
-	element = _type_size(die_type(array_die))
-	counts = _known_counts(array_die)
-	return element * prod(counts) if element and counts is not None else None
+def _product(factors: tuple[int | None, ...]) -> int | None:
+	"""Zero when a factor is, even beside an unknown one.
+
+	>>> _product((4, 3, 2)), _product((4, None)), _product((None, 0))
+	(24, None, 0)
+	"""
+	known = tuple(factor for factor in factors if factor is not None)
+	return prod(known) if len(known) == len(factors) or 0 in known else None
 
 
 def _own_layout(type_die: DIE | None) -> str | None:
@@ -575,7 +612,7 @@ def _member_name(member_die: DIE) -> str | None:
 	return None if name_attribute is None else string_value(name_attribute)
 
 
-def _member_offset(member_die: DIE) -> int | None:
+def member_offset(member_die: DIE) -> int | None:
 	location = member_die.attributes.get("DW_AT_data_member_location")
 	if location is None:
 		return 0

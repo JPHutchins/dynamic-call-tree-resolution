@@ -8,6 +8,11 @@ struct rows {
 	struct leaf tail[];
 };
 
+struct ended {
+	struct leaf leaf;
+	struct leaf tail[0];
+};
+
 union arms {
 	struct leaf leaf;
 	struct node node;
@@ -20,6 +25,7 @@ struct ctx {
 
 struct node nodes[2];
 struct rows rows;
+struct ended ended;
 union arms arms;
 struct ctx first_ctx;
 int counter;
@@ -31,6 +37,7 @@ int main(void) {
 	return (
 		nodes[0].flags +
 		(int) rows.count +
+		(int) ended.leaf.value +
 		arms.leaf.value +
 		first_ctx.x[0] +
 		counter +

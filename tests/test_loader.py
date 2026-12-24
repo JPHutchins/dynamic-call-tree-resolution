@@ -33,6 +33,7 @@ from dynamic_call_tree_resolution import (
 	StructPointerMember,
 	assignments,
 	load,
+	not_enumerated,
 )
 from dynamic_call_tree_resolution.loader import (
 	ArmRelocation,
@@ -52,15 +53,24 @@ from dynamic_call_tree_resolution.model import (
 	render_path,
 )
 from dynamic_call_tree_resolution.points_to import instruction_set_at, pointer_at, read_pointer
+from dynamic_call_tree_resolution.points_to.objects import covering_object, object_index_of
 from dynamic_call_tree_resolution.vsa import address_taken, linked_address_taken
 from tests.programs import span
-from tests.toolchains import FIXTURES, build_cortex_a15, build_cortex_m3, host_cc
+from tests.toolchains import (
+	FIXTURES,
+	build_cortex_a15,
+	build_cortex_m3,
+	build_cortex_m3_unit,
+	host_cc,
+)
 
 if TYPE_CHECKING:
 	from collections.abc import Callable, Mapping
 	from enum import IntEnum
 
 	from elftools.dwarf.die import DIE
+
+	from dynamic_call_tree_resolution import Program
 
 
 def test_load_functions_from_dwarf_and_symtab(fixture_elfs: dict[str, Path]) -> None:
@@ -394,6 +404,364 @@ def test_a_variable_of_a_merged_block_the_linker_dropped_is_no_object(tmp_path: 
 		"vectors",
 		False,
 	)
+
+
+@pytest.mark.image
+def test_a_computed_location_at_a_symbols_own_address_gives_it_no_type(tmp_path: Path) -> None:
+	program = load(_object_location_image(tmp_path, ".byte 0x03; .4byte second; .byte 0x9f"))
+	(second,) = (item for item in program.objects.values() if item.name == "second")
+	assert (second.type_name, second.size) == (None, 4)
+
+
+@pytest.fixture(scope="module")
+def shared_addresses(tmp_path_factory: pytest.TempPathFactory) -> Program:
+	return load(
+		build_cortex_m3(
+			(FIXTURES / "reproducers" / "shared_addresses.c",),
+			tmp_path_factory.mktemp("shared_addresses") / "image.elf",
+			"-g",
+			"-gstrict-dwarf",
+			"-O2",
+			"-ffunction-sections",
+			"-fdata-sections",
+			"-Wl,--gc-sections,--sort-section=name",
+		)
+	)
+
+
+@pytest.mark.image
+def test_a_variable_the_linker_dropped_does_not_hide_the_vector_table(
+	shared_addresses: Program,
+) -> None:
+	table = shared_addresses.objects[Address(0)]
+	assert (table.name, table.type_name) == ("vectors", "struct vector_table")
+	assert "dropped" not in {item.name for item in shared_addresses.objects.values()}
+
+
+@pytest.mark.image
+def test_a_local_hides_nothing_and_a_static_in_a_function_is_an_object(
+	tmp_path: Path,
+) -> None:
+	program = load(
+		build_cortex_m3(
+			(FIXTURES / "reproducers" / "shared_addresses.c",),
+			tmp_path / "image.elf",
+			"-g",
+			"-gstrict-dwarf",
+			"-O2",
+		)
+	)
+	assert {
+		item.name: _Described(item.type_name, item.size)
+		for item in program.objects.values()
+		if item.name
+		in {
+			"clock_device",
+			"declared_driver",
+			"unit.declared_driver",
+			"local_open",
+			"local_stop",
+			"calls",
+		}
+	} == {
+		"clock_device": _Described("struct device", 12),
+		"unit.declared_driver": _Described("struct driver", 8),
+		"calls": _Described("int", 4),
+	}
+	assert {
+		render_path(assignment.path)
+		for assignment in assignments(program)
+		if assignment.path[0] != "vectors"
+	} == {
+		"clock_device.init",
+		"clock_device.stop",
+		"unit.declared_driver.open",
+		"dropped.[0].init",
+		"table.[0]",
+		"table.[1]",
+	}
+
+
+@pytest.mark.image
+def test_an_empty_variable_hides_no_symbol_without_a_variable(shared_addresses: Program) -> None:
+	assert {
+		item.name: _Described(item.type_name, item.size)
+		for item in shared_addresses.objects.values()
+		if item.name in {"empty", "table"}
+	} == {"table": _Described("function pointer []", 8)}
+
+
+@pytest.mark.image
+def test_a_renamed_table_keeps_the_size_of_its_symbol(shared_addresses: Program) -> None:
+	assert {
+		item.name: _Described(item.type_name, item.size)
+		for item in shared_addresses.objects.values()
+		if item.name in {"labelled", "other_name"}
+	} == {"labelled": _Described("struct handlers", 12)}
+
+
+@pytest.mark.image
+def test_an_untyped_symbol_gives_a_zeroed_static_its_size(tmp_path: Path) -> None:
+	program = load(
+		build_cortex_m3(
+			(FIXTURES / "reproducers" / "shared_addresses.c",), tmp_path / "image.elf", "-g", "-O0"
+		)
+	)
+	assert {item.name: item.size for item in program.objects.values()}["command_line"] == 128
+
+
+class _Described(Struct):
+	"""What the image says of an object."""
+
+	type_name: str | None
+	size: int
+	has_signature: bool = False
+
+
+@pytest.mark.image
+@pytest.mark.parametrize(
+	("close", "slots"),
+	[
+		pytest.param("closed", ("first.[0]", "first.[1]"), id="functions"),
+		pytest.param("nullptr", (), id="mixed"),
+	],
+)
+def test_an_object_of_two_types_has_none_and_one_of_two_signatures_or_lengths_keeps_its_type(
+	tmp_path: Path, close: str, slots: tuple[str, ...]
+) -> None:
+	program = load(
+		build_cortex_m3(
+			tuple(FIXTURES / "reproducers" / name for name in ("two_types.c", "two_types_other.c")),
+			tmp_path / "image.elf",
+			"-g",
+			"-O2",
+			"-fcommon",
+			f"-DCLOSE={close}",
+		)
+	)
+	by_name = {item.name: item for item in program.objects.values()}
+	assert {
+		name: _Described(
+			type_name=by_name[name].type_name,
+			size=by_name[name].size,
+			has_signature=by_name[name].signature is not None,
+		)
+		for name in ("first", "nameless", "number", "stored", "hook", "hooks")
+	} == {
+		"first": _Described(None, 8),
+		"nameless": _Described(None, 8),
+		"number": _Described(None, 4),
+		"stored": _Described(None, 4),
+		"hook": _Described("function pointer", 4),
+		"hooks": _Described("function pointer []", 16, has_signature=True),
+	}
+	assert (
+		tuple(
+			render_path(assignment.path)
+			for assignment in assignments(program)
+			if assignment.path[0] != "vectors"
+		)
+		== slots
+	)
+	assert {
+		render_path(item.path): item.reason for item in not_enumerated(program)
+	} == dict.fromkeys(("first", "nameless", "stored"), SkipReason.HIDDEN_CODE)
+
+
+@pytest.mark.image
+@pytest.mark.parametrize("order", [1, -1], ids=["named_first", "labelled_first"])
+@pytest.mark.parametrize(
+	("named", "labelled", "objects", "slots"),
+	[
+		pytest.param(
+			"small_view.c",
+			"large_view.c",
+			{"first": _Described("struct small", 8)},
+			{"first.open": "opened"},
+			id="larger",
+		),
+		pytest.param(
+			"named_views.c",
+			"labelled_views.c",
+			{
+				"hook": _Described("unsigned int", 4),
+				"entry": _Described("struct tagged", 12),
+			},
+			{"hook": "opened", "entry.stop": "opened"},
+			id="same_size",
+		),
+	],
+)
+def test_an_object_keeps_the_type_of_its_symbols_namesake_and_is_listed_for_the_code_of_another(
+	tmp_path: Path,
+	order: int,
+	named: str,
+	labelled: str,
+	objects: dict[str, _Described],
+	slots: dict[str, str],
+) -> None:
+	program = load(
+		build_cortex_m3(
+			tuple(FIXTURES / "reproducers" / source for source in (named, labelled)[::order]),
+			tmp_path / "image.elf",
+			"-g",
+			"-O2",
+			"-fcommon",
+		)
+	)
+	by_name = {item.name: item for item in program.objects.values()}
+	assert {
+		name: _Described(by_name[name].type_name, by_name[name].size) for name in objects
+	} == objects
+	assert _candidate_names(program) == slots
+	assert {render_path(item.path): item.reason for item in not_enumerated(program)} == (
+		dict.fromkeys(objects, SkipReason.HIDDEN_CODE)
+	)
+
+
+@pytest.mark.image
+def test_an_object_of_several_types_may_hide_code_where_one_of_them_may_hold_it(
+	tmp_path: Path,
+) -> None:
+	program = load(
+		build_cortex_m3(
+			(
+				build_cortex_m3_unit(
+					FIXTURES / "reproducers" / "plain_words.c",
+					tmp_path / "plain_words.o",
+					"-g",
+					"-fcommon",
+				),
+				build_cortex_m3_unit(
+					FIXTURES / "reproducers" / "cxx_words.cpp",
+					tmp_path / "cxx_words.o",
+					"-gdwarf-4",
+				),
+			),
+			tmp_path / "image.elf",
+		)
+	)
+	assert {item.name for item in program.objects.values() if item.may_hide_code} == {
+		"class_member",
+		"private_handler",
+		"base_member",
+		"virtual_base",
+		"member_function",
+		"function_reference",
+		"pointer_reference",
+		"pointer_to_pointer",
+		"flexible_array",
+		"pointer_array",
+		"unknown_size",
+	}
+	assert {
+		item.name: item.type_name
+		for item in program.objects.values()
+		if item.name.startswith(("plain_", "private_"))
+	} == {
+		"plain_class": None,
+		"plain_reference": None,
+		"plain_pointer": None,
+		"plain_array": None,
+		"private_handler": "struct Private",
+	}
+
+
+@pytest.mark.image
+def test_static_members_of_two_classes_keep_their_symbols_names_and_an_empty_array_hides_nothing(
+	tmp_path: Path,
+) -> None:
+	unit = build_cortex_m3_unit(
+		FIXTURES / "reproducers" / "static_members.cpp", tmp_path / "unit.o", "-g", "-O2"
+	)
+	program = load(
+		build_cortex_m3((unit,), tmp_path / "image.elf", "-g", "-Wl,--sort-section=name")
+	)
+	assert {
+		render_path(assignment.path)
+		for assignment in assignments(program)
+		if assignment.path[0] != "vectors"
+	} == {"_ZN1A5tableE.open", "_ZN1B5tableE.open", "neighbour.open"}
+
+
+@pytest.mark.image
+def test_a_dropped_variable_does_not_claim_a_symbol_at_address_0(tmp_path: Path) -> None:
+	unit = build_cortex_m3_unit(
+		FIXTURES / "reproducers" / "dropped_at_zero.c",
+		tmp_path / "unit.o",
+		"-g",
+		"-fdata-sections",
+	)
+	table = load(build_cortex_m3((unit,), tmp_path / "image.elf", "-Wl,--gc-sections")).objects[
+		Address(0)
+	]
+	assert (table.name, table.type_name) == ("vectors", None)
+
+
+@pytest.mark.image
+def test_clangs_pointers_without_a_size_and_its_names_place_every_slot(tmp_path: Path) -> None:
+	program = load(
+		build_cortex_m3((FIXTURES / "reproducers" / "clang_variables.S",), tmp_path / "image.elf")
+	)
+	assert _candidate_names(program) == {
+		"table.[0]": "opened",
+		"table.[1]": "closed",
+		"_ZN1A8handlersB2v2E.runs.[0]": "closed",
+		"_ZN1A8handlersB2v2E.runs.[1]": "opened",
+		"calls.runs.[0]": "opened",
+		"calls.runs.[1]": "opened",
+		"endless.[0]": "closed",
+		"endless.[1]": "opened",
+		"entries.[0].run": "opened",
+		"entries.[0].stop": "opened",
+		"pair.run": "opened",
+	}
+
+
+@pytest.mark.image
+def test_a_type_with_a_function_pointer_at_a_computed_offset_may_hide_code(tmp_path: Path) -> None:
+	program = load(
+		build_cortex_m3((FIXTURES / "reproducers" / "clang_variables.S",), tmp_path / "image.elf")
+	)
+	assert {item.name for item in program.objects.values() if item.may_hide_code} == {
+		"table",
+		"entries",
+		"pair",
+	}
+
+
+@pytest.mark.image
+def test_a_size_comes_from_the_largest_symbol_or_the_images_pointers(tmp_path: Path) -> None:
+	objects = load(
+		build_cortex_m3((FIXTURES / "reproducers" / "clang_variables.S",), tmp_path / "image.elf")
+	).objects.values()
+	assert {item.name: item.size for item in objects if item.name in ("endless", "pair")} == {
+		"endless": 8,
+		"pair": 8,
+	}
+
+
+@pytest.mark.image
+def test_an_untyped_symbol_around_an_object_does_not_come_before_it(tmp_path: Path) -> None:
+	objects = load(
+		build_cortex_m3(
+			(FIXTURES / "reproducers" / "enclosing_symbol.c",), tmp_path / "image.elf", "-g", "-O2"
+		)
+	).objects
+	table = next(address for address, item in objects.items() if item.name == "table")
+	block = objects[Address(table - 4)]
+	assert (block.name, block.size) == ("block", 12)
+	assert covering_object(object_index_of(objects.values()), table) == objects[table]
+
+
+def _candidate_names(program: Program) -> dict[str, str]:
+	return {
+		render_path(assignment.path): ", ".join(
+			sorted(program.functions[target].name for target in assignment.candidates)
+		)
+		for assignment in assignments(program)
+		if assignment.path[0] != "vectors"
+	}
 
 
 def _object_location_image(directory: Path, second_location: str) -> Path:

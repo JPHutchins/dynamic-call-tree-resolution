@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, assert_never
 
 from dynamic_call_tree_resolution.composition import flatmap
@@ -36,9 +37,20 @@ if TYPE_CHECKING:
 def not_enumerated(program: Program) -> tuple[NotEnumerated, ...]:
 	return tuple(
 		flatmap(
-			partial(_object_skips, program, object_index(program)),
+			partial(_skips, program, object_index(program)),
 			sorted(program.objects.values(), key=_object_address),
 		)
+	)
+
+
+def _skips(
+	program: Program, objects: ObjectIndex, data_object: DataObject
+) -> Iterable[NotEnumerated]:
+	if not data_object.may_hide_code:
+		return _object_skips(program, objects, data_object)
+	return chain(
+		(NotEnumerated(path=(data_object.name,), reason=SkipReason.HIDDEN_CODE),),
+		_object_skips(program, objects, data_object) if data_object.type_name is not None else (),
 	)
 
 

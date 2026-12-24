@@ -82,6 +82,8 @@ class DataObject(Struct):
 	size: int
 	type_name: str | None
 	signature: FunctionSignature | None
+	may_hide_code: bool = False
+	"""A variable or a larger symbol there may hold code where this type shows none."""
 
 
 class FunctionPointerMember(Struct):
@@ -122,6 +124,7 @@ class SkipReason(StrEnum):
 	POINTER_TO_ARRAY = "pointer to an array"
 	UNSIZED_ARRAY = "array of unknown size"
 	UNTYPED_OBJECT = "object without a type"
+	HIDDEN_CODE = "object that may hold code without a slot"
 
 
 class SkippedMember(Struct):

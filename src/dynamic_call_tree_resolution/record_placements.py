@@ -41,6 +41,7 @@ class UnwalkedReason(StrEnum):
 	SIZE = "size unlike its layout's"
 	UNSIZED_ARRAY = "array of structures of unknown size"
 	CONFLICTING = "units define its key differently"
+	HIDDEN_CODE = "object that may hold code without a slot"
 
 
 class Unwalked(Struct):
@@ -92,6 +93,8 @@ def object_placements(
 	"""
 	if data_object.type_name is None:
 		return (Unwalked(reason=UnwalkedReason.UNTYPED, offset=0),)
+	if data_object.may_hide_code:
+		return (Unwalked(reason=UnwalkedReason.HIDDEN_CODE, offset=0),)
 	element = _element_name(data_object.type_name)
 	layout = layouts.get(element)
 	if layout is None:

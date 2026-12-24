@@ -85,6 +85,7 @@ def _load(stream: BinaryIO) -> Program:
 	dwarf = elf.get_dwarf_info(relocate_dwarf_sections=False) if elf.has_dwarf_info() else None
 	symtab = elf_symbol_table(elf)
 	pointer_size = elf.elfclass // 8
+	layouts = structure_layouts(dwarf)
 	byte_order = elf_byte_order(elf)
 	raw_sections = elf_sections(elf)
 	relocations = allocated_relocations(elf, raw_sections, pointer_size, byte_order)
@@ -108,8 +109,10 @@ def _load(stream: BinaryIO) -> Program:
 			objects_from_symtab(symtab),
 			objects_from_dwarf(dwarf, pointer_size, byte_order),
 			types_of_declarations(dwarf),
+			layouts,
+			pointer_size,
 		),
-		layouts=structure_layouts(dwarf),
+		layouts=layouts,
 		relocations=relocations,
 		sections={
 			Address(section.address): Section(
