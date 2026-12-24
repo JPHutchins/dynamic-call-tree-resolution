@@ -9,11 +9,18 @@ from functools import reduce
 from itertools import chain
 from typing import TYPE_CHECKING, assert_never
 
+from capstone import arm_const
 from salix import Struct, replace
 
 from dynamic_call_tree_resolution.vsa.abi import arm_predicated
-from dynamic_call_tree_resolution.vsa.cfg import CallsNoReturn, LeavesNoReturnInline
+from dynamic_call_tree_resolution.vsa.cfg import (
+	CallsNoReturn,
+	EntersCode,
+	LeavesNoReturnInline,
+)
 from dynamic_call_tree_resolution.vsa.conditions import Conditional, edge_values
+from dynamic_call_tree_resolution.vsa.lattice import Top
+from dynamic_call_tree_resolution.vsa.state import nothing_known, set_register
 
 if TYPE_CHECKING:
 	from collections.abc import Callable, Iterable, Mapping
@@ -59,6 +66,18 @@ def successor_states(
 				_outcome_states(
 					block, states, step, narrowing, edges.get(True), taken, len(states) - 1
 				),
+			)
+		case EntersCode(entered=entered, returned=returned, skipped=skipped):
+			return chain(
+				(
+					SuccessorState(successor, set_register(states[-2], arm_const.ARM_REG_LR, Top()))
+					for successor in entered
+				),
+				(
+					SuccessorState(successor, nothing_known(states[-1].globals))
+					for successor in returned
+				),
+				(SuccessorState(successor, states[-2]) for successor in skipped),
 			)
 		case CallsNoReturn() | LeavesNoReturnInline():
 			return ()

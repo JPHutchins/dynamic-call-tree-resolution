@@ -517,6 +517,13 @@ def arm_predicated(instruction: CsInsn) -> bool:
 	)
 
 
+def arm_pushes(instruction: CsInsn) -> bool:
+	return instruction.id in ARM_DESCENDING_STORES and (
+		instruction.id in (arm_const.ARM_INS_PUSH, arm_const.ARM_INS_VPUSH)
+		or (instruction.writeback and instruction.operands[0].reg == arm_const.ARM_REG_SP)
+	)
+
+
 def index_scale(machine: Machine, operand: CsOperand) -> int | None:
 	"""What a memory operand's index register is multiplied by; None for a shift other than left."""
 	match machine.family:

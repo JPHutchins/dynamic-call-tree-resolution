@@ -22,6 +22,7 @@ from dynamic_call_tree_resolution.vsa.abi import (
 )
 from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	Block,
+	EntersCode,
 	FunctionGraph,
 	LeavesNoReturnInline,
 	blocks_from,
@@ -35,6 +36,7 @@ from dynamic_call_tree_resolution.vsa.cfg.exits import (
 	outside_target,
 	unaccounted_blocks,
 )
+from dynamic_call_tree_resolution.vsa.cfg.linked_code import with_linked_code
 from dynamic_call_tree_resolution.vsa.cfg.never_returns import cut_calls_that_never_return
 from dynamic_call_tree_resolution.vsa.cfg.operands import (
 	named_address,
@@ -76,14 +78,18 @@ def control_flow_graphs(program: Program) -> dict[Address, FunctionGraph]:
 				program,
 				cut_calls_that_never_return(
 					program,
-					_with_entries(
-						program,
-						decoders,
-						{
-							start: graph
-							for start, graph in first_graphs.items()
-							if graph is not None
-						},
+					with_linked_code(
+						program.machine,
+						_with_entries(
+							program,
+							decoders,
+							{
+								start: graph
+								for start, graph in first_graphs.items()
+								if graph is not None
+							},
+						),
+						by_start.keys(),
 					),
 				),
 			),
@@ -298,7 +304,9 @@ def _comes_back_from_a_trap(machine: Machine, graph: FunctionGraph, last: Block)
 		frozenset(
 			block.start
 			for block in graph.blocks
-			if block.instructions[-1].id in ARM_CALLS and not arm_predicated(block.instructions[-1])
+			if block.instructions[-1].id in ARM_CALLS
+			and not isinstance(block.condition, EntersCode)
+			and not arm_predicated(block.instructions[-1])
 		),
 	)
 	return any(

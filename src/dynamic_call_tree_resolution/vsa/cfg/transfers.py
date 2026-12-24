@@ -23,6 +23,8 @@ from dynamic_call_tree_resolution.vsa.abi import (
 )
 
 if TYPE_CHECKING:
+	from collections.abc import Set as AbstractSet
+
 	from capstone import CsInsn, CsOperand
 
 
@@ -135,6 +137,13 @@ def _arm_call_target(instruction: CsInsn) -> int | None:
 	if operand.type != arm_const.ARM_OP_IMM:
 		return None
 	return operand.imm
+
+
+def linked_code(instruction: CsInsn, starts: AbstractSet[Address]) -> Address | None:
+	"""Where a direct branch with link goes, when no function starts there."""
+	callee = _arm_call_target(instruction)
+	target = None if callee is None else normalized(Address(callee), Machine.EM_ARM)
+	return None if target in starts else target
 
 
 def writes_pc(instruction: CsInsn) -> bool:

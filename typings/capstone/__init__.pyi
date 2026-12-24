@@ -51,6 +51,7 @@ class CsInsn:
 	operands: list[CsOperand]
 	cc: int
 	writeback: bool
+	post_index: bool
 	update_flags: bool
 
 	def regs_access(self) -> tuple[list[int], list[int]]: ...

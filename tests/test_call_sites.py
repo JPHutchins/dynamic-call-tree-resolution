@@ -379,13 +379,21 @@ def test_a_branch_into_a_functions_middle_reaches_its_sites_with_nothing_known(
 
 
 @pytest.mark.parametrize(
-	"code",
+	("code", "target"),
 	[
-		pytest.param("10b5 0446 00f002f8 a047 10bd 7047", id="before the call through one"),
-		pytest.param("10b5 0446 00f001f8 00bf a047 10bd", id="onto the path to the call"),
+		pytest.param(
+			"10b5 0446 00f002f8 a047 10bd 7047", Top(), id="that comes back before the call"
+		),
+		pytest.param(
+			"10b5 0446 00f001f8 00bf a047 10bd",
+			Known(frozenset({Address(0x3001)})),
+			id="onto the path to the call",
+		),
 	],
 )
-def test_a_call_into_a_functions_own_middle_leaves_its_arguments_known(code: str) -> None:
+def test_only_a_call_into_a_functions_own_middle_that_comes_back_leaves_nothing_known(
+	code: str, target: ValueSet
+) -> None:
 	"""``f: push {r4, lr}; mov r4, r0; bl mid; ...; blx r4``."""
 	(site,) = extract_call_sites(
 		build_program(
@@ -395,7 +403,27 @@ def test_a_call_into_a_functions_own_middle_leaves_its_arguments_known(code: str
 			pointer_size=4,
 		)
 	)
-	assert tracked_values(site) == {0x3001}
+	assert site.target == target
+
+
+def test_an_arm_subroutine_that_stores_its_return_address_in_a_list_comes_back() -> None:
+	"""``f: push {r4, lr}; mov r4, #0x3000; ...; bl 1f; mov r4, #0x4000; 3: blx r4; ...``.
+
+	``1: stmfd sp!, {lr}; ldmfd sp!, {pc}``.
+	"""
+	code = a32(
+		"e92d4010 e3a04a03 e3500000 0a000001 eb000002 e3a04901 e12fff34 e8bd8010 e92d4000 e8bd8000"
+	)
+	(site,) = extract_call_sites(
+		build_program(
+			Machine.EM_ARM,
+			(("f", 0x1000, len(code)),),
+			sections={0x1000: code},
+			pointer_size=4,
+			arm_code=((0x1000, 0x1000 + len(code)),),
+		)
+	)
+	assert tracked_values(site) == {0x3000, 0x4000}
 
 
 @pytest.mark.parametrize(
@@ -2231,7 +2259,7 @@ def test_arm_fixture_extracts_every_register_indirect_branch(
 
 
 def test_arm_call_in_window_clears_registers() -> None:
-	body = bytes.fromhex("00 4b 00 f0 00 f8 98 47") + _pointer(0x2000, 4)
+	body = bytes.fromhex("00 4b 00 f0 fd ff 98 47") + _pointer(0x2000, 4)
 	program = _program(
 		Machine.EM_ARM,
 		body,

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final
 from salix import Struct
 
 if TYPE_CHECKING:
-	from collections.abc import Callable, Mapping
+	from collections.abc import Callable, Container, Mapping
 
 
 _TRACKED_LIMIT: Final = 64
@@ -49,6 +49,15 @@ class Registers(Struct):
 
 
 UNKNOWN: Final = Registers(held={}, constants={})
+
+
+def without(registers: Registers, lost: Container[int]) -> Registers:
+	return Registers(
+		held={held: value for held, value in registers.held.items() if held not in lost},
+		constants={
+			known: value for known, value in registers.constants.items() if known not in lost
+		},
+	)
 
 
 class RegisterValue(Struct):

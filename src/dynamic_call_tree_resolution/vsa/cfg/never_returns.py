@@ -23,6 +23,7 @@ from dynamic_call_tree_resolution.vsa.abi import (
 from dynamic_call_tree_resolution.vsa.cfg.blocks import (
 	Block,
 	CallsNoReturn,
+	EntersCode,
 	FunctionGraph,
 	conditional_exit,
 	predecessors,
@@ -220,6 +221,7 @@ def _leaves(block: Block, machine: Machine, starts: frozenset[Address]) -> bool:
 	return (
 		not block.successors
 		or block.falls is not None
+		or (isinstance(block.condition, EntersCode) and not block.condition.entered)
 		or (branch is not None and branch.conditional and Address(branch.target) not in starts)
 		or (branch is None and conditional_exit(block.instructions[-1], machine, None))
 	)
