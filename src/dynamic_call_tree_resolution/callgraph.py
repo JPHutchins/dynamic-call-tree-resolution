@@ -90,7 +90,7 @@ class _Parsed[T](Struct):
 def parse_callgraph(path: Path) -> tuple[CallEdge, ...]:
 	return tuple(
 		CallEdge(caller=edge.sourcename, callee=edge.targetname)
-		for edge in _parse_vcg(path.read_text())
+		for edge in map(_edge, _read_graph(path).get("edge", []))
 	)
 
 
@@ -115,7 +115,7 @@ def callgraph_files(build_directory: Path) -> tuple[CallgraphFile, ...]:
 def callgraph_locations(path: Path) -> Mapping[str, SourceLocation]:
 	return {
 		entry["title"]: location
-		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.get("node", [])
+		for entry in _read_graph(path).get("node", [])
 		if "title" in entry
 		if (location := _label_location(entry.get("label", ""))) is not None
 	}
@@ -124,7 +124,7 @@ def callgraph_locations(path: Path) -> Mapping[str, SourceLocation]:
 def indirect_calls(path: Path) -> tuple[IndirectCall, ...]:
 	return tuple(
 		IndirectCall(caller=entry["sourcename"], location=location)
-		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.get("edge", [])
+		for entry in _read_graph(path).get("edge", [])
 		if entry.get("targetname") == "__indirect_call"
 		if (location := _location(entry.get("label", ""))) is not None
 	)
@@ -134,7 +134,7 @@ def libcall_nodes(path: Path) -> frozenset[str]:
 	"""The calls GCC records as ``<built-in>``: libgcc and libc routines it emits itself."""
 	return frozenset(
 		entry["title"]
-		for entry in _parse_body(_tokenize(path.read_text()), 0, "graph").value.get("node", [])
+		for entry in _read_graph(path).get("node", [])
 		if "title" in entry and entry.get("label", "").split(r"\n")[1:2] == ["<built-in>"]
 	)
 
@@ -175,10 +175,12 @@ def _location(place: str) -> SourceLocation | None:
 			)
 
 
-def _parse_vcg(text: str) -> tuple[_VcgEdge, ...]:
-	return tuple(
-		_edge(entry) for entry in _parse_body(_tokenize(text), 0, "graph").value.get("edge", [])
-	)
+def _read_graph(path: Path) -> dict[str, list[dict[str, str]]]:
+	tokens = _tokenize(path.read_text())
+	try:
+		return _parse_body(tokens, 0, "graph").value
+	except IndexError:
+		raise ValueError(f"{path} is not a call graph: unexpected end of file") from None
 
 
 def _edge(entry: dict[str, str]) -> _VcgEdge:

@@ -41,6 +41,15 @@ def test_parse_callgraph_without_edges(tmp_path: Path) -> None:
 	assert parse_callgraph(callgraph_file) == ()
 
 
+@pytest.mark.parametrize("text", ["", "   \n", "graph:", "graph: {", "graph: { node: { title:"])
+def test_load_callgraph_names_incomplete_file(tmp_path: Path, text: str) -> None:
+	(tmp_path / "valid.ci").write_text(VCG_CONTENT)
+	incomplete = tmp_path / "none.ci"
+	incomplete.write_text(text)
+	with pytest.raises(ValueError, match=r"none\.ci is not a call graph"):
+		load_callgraph(tmp_path)
+
+
 def test_parse_callgraph_rejects_malformed_graph(tmp_path: Path) -> None:
 	callgraph_file = tmp_path / "bad.ci"
 	callgraph_file.write_text("graph: { edge: { sourcename main }\n")
